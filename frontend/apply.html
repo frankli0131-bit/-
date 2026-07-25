@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>通讯卡开卡申请</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #f4f7fb; min-height: 100vh; color: #1b2b42; display: flex; align-items: flex-start; justify-content: center; padding: 38px 16px; }
+  .wrap { width: 100%; max-width: 780px; }
+  .card { background: #fff; border-radius: 16px; box-shadow: 0 12px 34px rgba(26,50,80,.09); border: 1px solid #e7edf4; overflow: hidden; }
+  .head { padding: 26px 30px 22px; background: linear-gradient(120deg,#125fbd,#2a81ed); color:#fff; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 44px; height: 44px; border-radius: 12px; background: rgba(255,255,255,.16); color: #fff;
+    font-weight: 700; font-size: 20px; display: flex; align-items: center; justify-content: center; }
+  .brand h1 { font-size: 21px; margin: 0; }
+  .brand p { margin: 3px 0 0; font-size: 13px; color: rgba(255,255,255,.84); }
+  .body { padding: 10px 30px 28px; }
+  #formView { display:grid; grid-template-columns:1fr 1fr; column-gap:16px; }
+  .fld { margin-top: 16px; }
+  .fld.full-field, #deviceBlock, .err, .btn, .note { grid-column:1 / -1; }
+  .fld label { display: block; font-size: 12px; color: #64748b; margin-bottom: 6px; font-weight: 650; }
+  .fld label .req { color: #e5484d; margin-left: 2px; }
+  .fld input, .fld select, .fld textarea { width: 100%; padding: 11px 12px; font-size: 15px;
+    border: 1px solid #dbe4ef; border-radius: 8px; background: #fcfdff; color: #1b2b42; outline: none; font-family: inherit; }
+  .fld input:focus, .fld select:focus, .fld textarea:focus { border-color: #79b7ff; background: #fff; box-shadow:0 0 0 3px #edf6ff; }
+  .fld textarea { min-height: 72px; resize: vertical; }
+  .hint { font-size: 12px; color: #8491a4; margin-top: 5px; }
+  .btn { width: 100%; margin-top: 22px; padding: 13px; font-size: 16px; font-weight: 700; color: #fff;
+    background: #1677ff; border: none; border-radius: 9px; cursor: pointer; box-shadow:0 6px 13px rgba(22,119,255,.2); }
+  .btn:hover { background: #145fc7; }
+  .btn:disabled { opacity: .6; cursor: not-allowed; }
+  #deviceBlock { display:grid; grid-template-columns:1fr 1fr; gap:0 16px; margin-top:16px; padding:0 14px 14px; border:1px solid #cfe4ff; border-radius:10px; background:#f5faff; }
+  #deviceBlock .fld:last-child { grid-column:1/-1; }
+  .note { margin-top: 16px; font-size: 12px; color: #69788c; line-height: 1.7; background: #f6f9fd; border:1px solid #e5edf6; padding: 12px 14px; border-radius: 9px; }
+  .err { color: #e5484d; font-size: 13px; margin-top: 12px; min-height: 18px; }
+  .ok-screen { text-align: center; padding: 40px 28px; }
+  .ok-icon { width: 64px; height: 64px; border-radius: 50%; background: #e6f6ec; color: #16a34a;
+    font-size: 34px; display: flex; align-items: center; justify-content: center; margin: 0 auto 16px; }
+  .ok-screen h2 { margin: 0 0 8px; font-size: 20px; }
+  .ok-no { font-size: 15px; color: #1f2430; margin: 12px 0; }
+  .ok-no b { font-size: 20px; color: #1677ff; letter-spacing: .5px; }
+  .ok-desc { font-size: 13px; color: #7b8194; line-height: 1.7; }
+  .link-btn { margin-top: 22px; background: none; border: 1px solid #dbe4ef; color: #1677ff;
+    padding: 10px 20px; border-radius: 9px; font-size: 14px; cursor: pointer; }
+  .hidden { display: none !important; }
+  @media(max-width:620px){body{padding:20px 12px}.head{padding:22px 20px}.body{padding:8px 20px 22px}#formView,#deviceBlock{grid-template-columns:1fr}.fld.full-field,#deviceBlock,.err,.btn,.note{grid-column:auto}#deviceBlock .fld:last-child{grid-column:auto}}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="head">
+        <div class="brand">
+          <div class="logo">卡</div>
+          <div>
+            <h1>通讯卡开卡申请</h1>
+            <p>请如实填写，提交后由本单位负责人汇总送审</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 表单 -->
+      <div class="body" id="formView">
+        <div class="fld">
+          <label>使用人姓名<span class="req">*</span></label>
+          <input id="user_name" maxlength="30" placeholder="持卡人真实姓名" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label>所属分公司<span class="req">*</span></label>
+          <select id="manage_unit"><option value="">加载中…</option></select>
+          <div class="hint">决定由哪个分公司负责人汇总提交，请务必选对</div>
+        </div>
+        <div class="fld">
+          <label>身份证号</label>
+          <input id="id_card" maxlength="18" placeholder="用于实名登记，建议填写" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label>现单位 / 部门</label>
+          <input id="user_unit" maxlength="40" placeholder="如：户内一所交道口服务中心" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label>职务</label>
+          <input id="position" maxlength="30" placeholder="如：业务员" autocomplete="off">
+        </div>
+        <div class="fld full-field">
+          <label>业务场景</label>
+          <input id="business_scene" maxlength="60" placeholder="如：居民巡检 / 联系用户业务" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label>通信连续性要求</label>
+          <select id="continuity">
+            <option value="">（请选择）</option>
+            <option value="高">高</option>
+            <option value="中">中</option>
+            <option value="低">低</option>
+          </select>
+          <div class="hint">是否需要长期在线不断网，如无特殊要求可选「低」</div>
+        </div>
+        <div class="fld">
+          <label>是否单位配发设备<span class="req">*</span></label>
+          <select id="is_unit_device">
+            <option value="">（请选择）</option>
+            <option value="是">是 —— 由单位配发的设备</option>
+            <option value="否">否 —— 个人自有设备</option>
+          </select>
+        </div>
+        <div id="deviceBlock" class="hidden">
+          <div class="fld">
+            <label>绑定设备型号<span class="req">*</span></label>
+            <input id="device_model" maxlength="40" placeholder="如：Mate60 Pro" autocomplete="off">
+          </div>
+          <div class="fld">
+            <label>绑定设备编号（IMEI/序列号）</label>
+            <input id="device_no" maxlength="40" placeholder="设备的 IMEI 或序列号" autocomplete="off">
+          </div>
+          <div class="fld">
+            <label>绑定设备地点</label>
+            <input id="device_location" maxlength="40" placeholder="如：北京" autocomplete="off">
+          </div>
+        </div>
+        <div class="fld">
+          <label>联系电话</label>
+          <input id="contact_phone" maxlength="20" placeholder="本人手机号，便于开卡后联系" autocomplete="off" inputmode="tel">
+        </div>
+        <div class="fld full-field">
+          <label>申请事由</label>
+          <textarea id="reason" maxlength="200" placeholder="如：新员工入职配卡 / 原卡损坏更换"></textarea>
+        </div>
+        <div class="err" id="err"></div>
+        <button class="btn" id="submitBtn">提交申请</button>
+        <div class="note">
+          说明：本页仅为登记开卡需求，不即时开卡。提交后由本单位负责人在系统内汇总送 OA 审批，
+          审批通过后建卡；实际号码由运营商发放后再补录。号码请勿在此填写。
+        </div>
+      </div>
+
+      <!-- 成功 -->
+      <div class="body ok-screen hidden" id="okView">
+        <div class="ok-icon">✓</div>
+        <h2>提交成功</h2>
+        <div class="ok-no">申请单号　<b id="okNo"></b></div>
+        <div class="ok-desc" id="okDesc"></div>
+        <button class="link-btn" id="againBtn">再填一张</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  async function loadUnits() {
+    try {
+      const r = await fetch('/api/public/units').then(x => x.json());
+      const sel = $('manage_unit');
+      sel.innerHTML = '<option value="">（请选择）</option>' +
+        (r.units || []).map(u => `<option value="${u.replace(/"/g,'&quot;')}">${u}</option>`).join('');
+    } catch (e) { $('manage_unit').innerHTML = '<option value="">加载失败，请刷新</option>'; }
+  }
+
+  // 是否单位配发设备 → 显隐设备信息
+  $('is_unit_device').addEventListener('change', e => {
+    $('deviceBlock').classList.toggle('hidden', e.target.value !== '是');
+  });
+
+  async function submit() {
+    $('err').textContent = '';
+    const isUnitDev = $('is_unit_device').value;
+    const body = {
+      user_name: $('user_name').value.trim(),
+      manage_unit: $('manage_unit').value,
+      id_card: $('id_card').value.trim(),
+      user_unit: $('user_unit').value.trim(),
+      position: $('position').value.trim(),
+      business_scene: $('business_scene').value.trim(),
+      continuity: $('continuity').value,
+      is_unit_device: isUnitDev,
+      device_model: isUnitDev === '是' ? $('device_model').value.trim() : '',
+      device_no: isUnitDev === '是' ? $('device_no').value.trim() : '',
+      device_location: isUnitDev === '是' ? $('device_location').value.trim() : '',
+      contact_phone: $('contact_phone').value.trim(),
+      reason: $('reason').value.trim(),
+    };
+    if (!body.user_name) { $('err').textContent = '请填写使用人姓名'; return; }
+    if (!body.manage_unit) { $('err').textContent = '请选择所属分公司'; return; }
+    if (!isUnitDev) { $('err').textContent = '请选择是否单位配发设备'; return; }
+    if (isUnitDev === '是' && !body.device_model) { $('err').textContent = '单位配发设备，请填写绑定设备型号'; return; }
+    if (body.id_card && !/^\d{17}[\dXx]$/.test(body.id_card)) {
+      $('err').textContent = '身份证号格式不正确（应为18位）'; return; }
+    const btn = $('submitBtn'); btn.disabled = true; btn.textContent = '提交中…';
+    try {
+      const res = await fetch('/api/public/apply', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '提交失败');
+      $('okNo').textContent = data.app_no;
+      $('okDesc').innerHTML = `已登记到 <b>${body.manage_unit}</b>，请通知本单位负责人在系统内汇总提交审批。`;
+      $('formView').classList.add('hidden');
+      $('okView').classList.remove('hidden');
+    } catch (e) {
+      $('err').textContent = e.message;
+    } finally { btn.disabled = false; btn.textContent = '提交申请'; }
+  }
+
+  function reset() {
+    ['user_name','id_card','user_unit','position','business_scene','device_model',
+     'device_no','device_location','contact_phone','reason'].forEach(id => $(id).value = '');
+    ['manage_unit','continuity','is_unit_device'].forEach(id => $(id).value = '');
+    $('deviceBlock').classList.add('hidden');
+    $('okView').classList.add('hidden');
+    $('formView').classList.remove('hidden');
+    window.scrollTo(0, 0);
+  }
+
+  $('submitBtn').addEventListener('click', submit);
+  $('againBtn').addEventListener('click', reset);
+  loadUnits();
+</script>
+</body>
+</html>

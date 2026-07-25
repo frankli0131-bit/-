@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>集团通讯卡台账管理系统</title>
+  <link rel="stylesheet" href="styles.css?v=9" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login" class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo">卡</div>
+        <div>
+          <h1>集团通讯卡台账管理系统</h1>
+          <p>实名制卡 · 物联网卡 · 统一台账 · 分权维护</p>
+        </div>
+      </div>
+      <form id="loginForm">
+        <label>账号</label>
+        <input id="username" placeholder="集团管理员：admin，分公司：单位名称" autocomplete="username" />
+        <label>密码</label>
+        <input id="password" type="password" placeholder="请输入密码" autocomplete="current-password" />
+        <button type="submit" class="btn-primary btn-block">登 录</button>
+        <div id="loginErr" class="login-err"></div>
+      </form>
+      <a class="public-apply-entry" href="/apply">我要申请开卡 <span>→</span></a>
+      <div class="login-tip">默认：admin / admin123（集团）　分公司账号 / 123456</div>
+    </div>
+  </div>
+
+  <!-- 主应用 -->
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand"><span class="logo sm">⌁</span><span class="brand-text">通讯卡台账</span></div>
+      <div class="side-context">
+        <span class="side-context-label">当前账号</span>
+        <b id="sideUser">—</b>
+        <span id="sideRole" class="side-context-role">正在加载权限</span>
+      </div>
+      <nav>
+        <a class="nav-item active" data-view="dashboard"><span class="ic">▤</span>查询看板</a>
+        <a class="nav-item" data-view="realname"><span class="ic">☎</span>实名制卡</a>
+        <a class="nav-item" data-view="iot"><span class="ic">▣</span>物联网卡</a>
+        <a class="nav-item" data-view="applications"><span class="ic">✎</span>申请审批<span id="navBadge" class="nav-badge hidden">0</span></a>
+        <a class="nav-item" data-view="bills"><span class="ic">￥</span>账单分析</a>
+        <a class="nav-item nav-group-only" data-view="contracts"><span class="ic">▥</span>合同费用</a>
+        <a class="nav-item nav-group-only" data-view="projects"><span class="ic">▦</span>续建项目</a>
+        <a class="nav-item nav-group-only" data-view="apply"><span class="ic">✚</span>月度申报</a>
+        <a class="nav-item nav-group-only" data-view="logs"><span class="ic">⎙</span>操作日志</a>
+      </nav>
+      <a class="side-public-link" href="/apply" target="_blank" rel="noopener"><span class="ic">↗</span>公开开卡申请</a>
+      <div class="side-foot">通讯卡台账 · OA 联动</div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="top-title"><span id="crumb" class="crumb">查询看板</span><span class="top-subtitle">集团通讯卡统一管理</span></div>
+        <div class="user-box">
+          <span id="userLabel" class="user-label"></span>
+          <button id="logoutBtn" class="btn-ghost btn-sm">退出</button>
+        </div>
+      </header>
+
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+
+  <!-- 弹窗容器 -->
+  <div id="modal" class="modal hidden">
+    <div class="modal-mask"></div>
+    <div class="modal-box">
+      <div class="modal-head"><span id="modalTitle">编辑</span><button id="modalClose" class="modal-x">×</button></div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-foot">
+        <button id="modalCancel" class="btn-ghost">取消</button>
+        <button id="modalSave" class="btn-primary">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js?v=15"></script>
+</body>
+</html>

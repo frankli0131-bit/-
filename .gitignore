@@ -1,0 +1,21 @@
+# Local development environment and editor metadata
+.venv/
+.DS_Store
+.claude/
+
+# Python cache and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Locally maintained ledger data, uploaded source files, and SQLite sidecars
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Generated exports and temporary Office files
+~$*
+*.bak
