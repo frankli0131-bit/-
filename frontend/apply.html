@@ -73,11 +73,11 @@
           <div class="hint">决定由哪个分公司负责人汇总提交，请务必选对</div>
         </div>
         <div class="fld">
-          <label>身份证号</label>
+          <label>身份证号<span class="req">*</span></label>
           <input id="id_card" maxlength="18" placeholder="用于实名登记，建议填写" autocomplete="off">
         </div>
         <div class="fld">
-          <label>现单位 / 部门</label>
+          <label>现单位 / 部门<span class="req">*</span></label>
           <input id="user_unit" maxlength="40" placeholder="如：户内一所交道口服务中心" autocomplete="off">
         </div>
         <div class="fld">
@@ -85,11 +85,11 @@
           <input id="position" maxlength="30" placeholder="如：业务员" autocomplete="off">
         </div>
         <div class="fld full-field">
-          <label>业务场景</label>
+          <label>业务场景<span class="req">*</span></label>
           <input id="business_scene" maxlength="60" placeholder="如：居民巡检 / 联系用户业务" autocomplete="off">
         </div>
         <div class="fld">
-          <label>通信连续性要求</label>
+          <label>通信连续性要求<span class="req">*</span></label>
           <select id="continuity">
             <option value="">（请选择）</option>
             <option value="高">高</option>
@@ -149,6 +149,27 @@
 
 <script>
   const $ = id => document.getElementById(id);
+  function normalizeMobile(value) {
+    let s = String(value || '').trim().replace(/[０-９]/g, c => String(c.charCodeAt(0) - 0xFEE0));
+    s = s.replace(/[\s\-（）()]/g, '').replace(/^\+86/, '').replace(/^0086/, '');
+    if (/^86\d{11}$/.test(s)) s = s.slice(2);
+    return /^1[3-9]\d{9}$/.test(s) ? s : '';
+  }
+  function personNameError(value) {
+    const name = String(value || '').trim().replace(/\s+/g, ' ');
+    const isLetter = ch => /[\u3400-\u9FFF\uF900-\uFAFF]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase();
+    if (![...name].some(isLetter)) return '使用人姓名必须包含文字，不能填写纯数字或符号';
+    return [...name].every(ch => isLetter(ch) || " ·•.'’-－".includes(ch)) ? '' : '使用人姓名不能包含数字及其他符号';
+  }
+  function idCardError(value) {
+    const id = String(value || '').trim().replace(/\s+/g, '').replace(/[０-９]/g, c => String(c.charCodeAt(0) - 0xFEE0)).toUpperCase();
+    if (!/^\d{17}[\dX]$/.test(id)) return '身份证号格式不正确（应为18位，末位可为X）';
+    const y = +id.slice(6, 10), m = +id.slice(10, 12), d = +id.slice(12, 14), born = new Date(y, m - 1, d);
+    if (born.getFullYear() !== y || born.getMonth() !== m - 1 || born.getDate() !== d) return '身份证号中的出生日期无效';
+    if (born > new Date()) return '身份证号中的出生日期不能晚于今天';
+    const w = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2], checks = '10X98765432';
+    return id[17] === checks[id.slice(0, 17).split('').reduce((sum, n, i) => sum + (+n) * w[i], 0) % 11] ? '' : '身份证号校验码不正确';
+  }
   async function loadUnits() {
     try {
       const r = await fetch('/api/public/units').then(x => x.json());
@@ -183,10 +204,18 @@
     };
     if (!body.user_name) { $('err').textContent = '请填写使用人姓名'; return; }
     if (!body.manage_unit) { $('err').textContent = '请选择所属分公司'; return; }
+    if (!body.id_card) { $('err').textContent = '请填写身份证号'; return; }
+    if (!body.user_unit) { $('err').textContent = '请填写现单位 / 部门'; return; }
+    if (!body.business_scene) { $('err').textContent = '请填写业务场景'; return; }
+    if (!body.continuity) { $('err').textContent = '请选择通信连续性要求'; return; }
     if (!isUnitDev) { $('err').textContent = '请选择是否单位配发设备'; return; }
     if (isUnitDev === '是' && !body.device_model) { $('err').textContent = '单位配发设备，请填写绑定设备型号'; return; }
-    if (body.id_card && !/^\d{17}[\dXx]$/.test(body.id_card)) {
-      $('err').textContent = '身份证号格式不正确（应为18位）'; return; }
+    const nameError = personNameError(body.user_name);
+    if (nameError) { $('err').textContent = nameError; return; }
+    const identityError = idCardError(body.id_card);
+    if (identityError) { $('err').textContent = identityError; return; }
+    if (body.contact_phone && !normalizeMobile(body.contact_phone)) {
+      $('err').textContent = '联系电话格式不正确（应为11位中国大陆手机号）'; return; }
     const btn = $('submitBtn'); btn.disabled = true; btn.textContent = '提交中…';
     try {
       const res = await fetch('/api/public/apply', {
