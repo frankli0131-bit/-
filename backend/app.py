@@ -10,7 +10,7 @@ import json
 import hashlib
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Depends, Header, Query, UploadFile, File
@@ -21,13 +21,13 @@ from pydantic import BaseModel
 import oa_adapter
 import bill_import
 import pdf_import
+import phone_import
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# 数据库路径默认 data/ledger.db，可用环境变量 LEDGER_DB 覆盖（便于用副本测试、不动生产库）
 DB_PATH = os.environ.get("LEDGER_DB") or os.path.join(HERE, "..", "data", "ledger.db")
 FRONTEND_DIR = os.path.join(HERE, "..", "frontend")
 
-app = FastAPI(title="集团通讯卡台账管理系统", version="0.1")
+app = FastAPI(title="集团通讯卡台账管理系统", version="0.2")
 
 # ---------------------------------------------------------------- 数据库
 
@@ -153,6 +153,100 @@ def hash_pw(pw: str) -> str:
     return hashlib.sha256(("rqjt$" + pw).encode("utf-8")).hexdigest()
 
 
+PERMISSION_DEFS = [
+    {"key": "dashboard.view", "label": "查看查询看板", "group": "基础"},
+    {"key": "realname.view", "label": "查看实名卡", "group": "实名卡"},
+    {"key": "realname.apply", "label": "发起实名卡申请", "group": "实名卡"},
+    {"key": "iot.view", "label": "查看物联网卡", "group": "物联网卡"},
+    {"key": "iot.manage", "label": "维护物联网卡", "group": "物联网卡"},
+    {"key": "applications.view", "label": "查看申请审批", "group": "申请审批"},
+    {"key": "applications.manage", "label": "编辑及提交申请", "group": "申请审批"},
+    {"key": "bills.view", "label": "查看账单分析", "group": "账单"},
+    {"key": "bills.manage", "label": "导入账单", "group": "账单"},
+    {"key": "logs.view", "label": "查看操作日志", "group": "系统管理"},
+    {"key": "permissions.manage", "label": "管理用户权限", "group": "系统管理"},
+]
+PERMISSION_KEYS = {item["key"] for item in PERMISSION_DEFS}
+MANAGE_IMPLIES_VIEW = {
+    "iot.manage": "iot.view",
+    "applications.manage": "applications.view",
+    "bills.manage": "bills.view",
+}
+GROUP_DEFAULT_PERMISSIONS = sorted(PERMISSION_KEYS)
+BRANCH_DEFAULT_PERMISSIONS = [
+    "dashboard.view", "realname.view", "realname.apply", "iot.view",
+    "applications.view", "applications.manage", "bills.view",
+]
+
+
+def _normalize_permissions(permissions):
+    result = {str(key) for key in (permissions or []) if str(key) in PERMISSION_KEYS}
+    for manage, view in MANAGE_IMPLIES_VIEW.items():
+        if manage in result:
+            result.add(view)
+    if "realname.apply" in result:
+        result.add("realname.view")
+    return sorted(result)
+
+
+def ensure_permission_profiles():
+    """为每个用户保存独立权限组合；空数组也会保留，不会在重启后被重新授权。"""
+    conn = get_conn()
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS user_permission_profiles (
+            username TEXT PRIMARY KEY,
+            permissions TEXT NOT NULL,
+            updated_at TEXT
+        )"""
+    )
+    rows = conn.execute("SELECT username,role FROM users").fetchall()
+    for row in rows:
+        exists = conn.execute(
+            "SELECT 1 FROM user_permission_profiles WHERE username=?",
+            (row["username"],)).fetchone()
+        if not exists:
+            defaults = GROUP_DEFAULT_PERMISSIONS if row["role"] == "group" else BRANCH_DEFAULT_PERMISSIONS
+            conn.execute(
+                """INSERT INTO user_permission_profiles(username,permissions,updated_at)
+                   VALUES (?,?,?)""",
+                (row["username"], json.dumps(defaults, ensure_ascii=False), now_str()))
+    conn.commit()
+    conn.close()
+
+
+def _user_permissions(conn, username, role=None):
+    row = conn.execute(
+        "SELECT permissions FROM user_permission_profiles WHERE username=?",
+        (username,)).fetchone()
+    if row:
+        try:
+            return _normalize_permissions(json.loads(row["permissions"] or "[]"))
+        except Exception:
+            return []
+    defaults = GROUP_DEFAULT_PERMISSIONS if role == "group" else BRANCH_DEFAULT_PERMISSIONS
+    return list(defaults)
+
+
+def has_permission(user, permission):
+    return permission in set(user.get("permissions") or [])
+
+
+def require_permission(user, permission):
+    if not has_permission(user, permission):
+        label = next((item["label"] for item in PERMISSION_DEFS
+                      if item["key"] == permission), permission)
+        raise HTTPException(status_code=403, detail=f"当前账号没有“{label}”权限")
+
+
+def require_any_permission(user, *permissions):
+    if not any(has_permission(user, permission) for permission in permissions):
+        labels = [next((item["label"] for item in PERMISSION_DEFS
+                        if item["key"] == permission), permission)
+                  for permission in permissions]
+        raise HTTPException(status_code=403, detail="当前账号至少需要以下一项权限：" +
+                            "、".join(labels))
+
+
 def ensure_users():
     """首次启动时建用户表，并按台账中的主管单位自动生成分公司账号。"""
     conn = get_conn()
@@ -212,12 +306,15 @@ def current_user(authorization: Optional[str] = Header(None),
 def login(req: LoginReq):
     conn = get_conn()
     row = conn.execute("SELECT * FROM users WHERE username=?", (req.username,)).fetchone()
-    conn.close()
     if not row or row["pw_hash"] != hash_pw(req.password):
+        conn.close()
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    permissions = _user_permissions(conn, row["username"], row["role"])
+    conn.close()
     token = secrets.token_hex(16)
     user = {"username": row["username"], "role": row["role"],
-            "unit": row["unit"], "display": row["display"]}
+            "unit": row["unit"], "display": row["display"],
+            "permissions": permissions}
     SESSIONS[token] = user
     return {"token": token, **user}
 
@@ -234,10 +331,154 @@ def me(user=Depends(current_user)):
     return user
 
 
+def _permission_units(conn):
+    """权限管理可选单位：已有分公司账号及实名卡主管单位的并集。"""
+    account_units = [r[0] for r in conn.execute(
+        "SELECT DISTINCT unit FROM users WHERE unit IS NOT NULL AND unit<>''").fetchall()]
+    ledger_units = [r[0] for r in conn.execute(
+        "SELECT DISTINCT manage_unit FROM realname_cards "
+        "WHERE manage_unit IS NOT NULL AND manage_unit<>''").fetchall()]
+    return sorted(set(account_units) | set(ledger_units))
+
+
+@app.get("/api/users")
+def list_users(user=Depends(current_user)):
+    require_permission(user, "permissions.manage")
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT username,display,role,unit FROM users
+           ORDER BY CASE role WHEN 'group' THEN 0 ELSE 1 END,
+                    COALESCE(unit,''),username"""
+    ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["permissions"] = _user_permissions(conn, row["username"], row["role"])
+        item["permission_labels"] = [
+            definition["label"] for definition in PERMISSION_DEFS
+            if definition["key"] in item["permissions"]
+        ]
+        item["is_current"] = row["username"] == user["username"]
+        items.append(item)
+    units = _permission_units(conn)
+    conn.close()
+    return {"items": items, "units": units, "permission_defs": PERMISSION_DEFS,
+            "summary": {
+                "total": len(items),
+                "groups": sum(1 for item in items if item["role"] == "group"),
+                "branches": sum(1 for item in items if item["role"] == "branch"),
+                "permission_admins": sum(
+                    1 for item in items if "permissions.manage" in item["permissions"]),
+            }}
+
+
+class BatchPermissionReq(BaseModel):
+    usernames: list
+    permissions: list
+    role: Optional[str] = None
+    unit: Optional[str] = None
+
+
+@app.post("/api/users/batch-permissions")
+def batch_update_permissions(req: BatchPermissionReq, user=Depends(current_user)):
+    require_permission(user, "permissions.manage")
+    usernames = list(dict.fromkeys(str(name).strip() for name in (req.usernames or [])
+                                   if str(name).strip()))
+    if not usernames:
+        raise HTTPException(status_code=400, detail="请至少选择一个用户")
+    if req.role not in (None, "", "group", "branch"):
+        raise HTTPException(status_code=400, detail="目标权限不正确")
+    target_permissions = _normalize_permissions(req.permissions)
+    unknown = sorted(set(str(key) for key in (req.permissions or [])) - PERMISSION_KEYS)
+    if unknown:
+        raise HTTPException(status_code=400, detail="包含未知权限：" + "、".join(unknown))
+    conn = get_conn()
+    placeholders = ",".join("?" * len(usernames))
+    rows = conn.execute(
+        f"SELECT username,display,role,unit FROM users WHERE username IN ({placeholders})",
+        usernames).fetchall()
+    if len(rows) != len(usernames):
+        found = {row["username"] for row in rows}
+        conn.close()
+        raise HTTPException(status_code=404, detail="用户不存在：" +
+                            "、".join(name for name in usernames if name not in found))
+
+    target_role = req.role or None
+    target_unit = None
+    if target_role == "branch":
+        target_unit = (req.unit or "").strip()
+        if not target_unit:
+            conn.close()
+            raise HTTPException(status_code=400, detail="分公司负责人必须指定所属单位")
+        if target_unit not in _permission_units(conn):
+            conn.close()
+            raise HTTPException(status_code=400, detail="所属单位不在系统名单内")
+
+    if target_role == "branch":
+        group_count = conn.execute(
+            "SELECT COUNT(*) c FROM users WHERE role='group'").fetchone()["c"]
+        demotions = sum(1 for row in rows if row["role"] == "group")
+        if group_count - demotions < 1:
+            conn.close()
+            raise HTTPException(status_code=400, detail="系统必须保留至少一个集团管理员")
+
+    all_users = conn.execute("SELECT username,role FROM users").fetchall()
+    resulting_profiles = {
+        row["username"]: set(_user_permissions(conn, row["username"], row["role"]))
+        for row in all_users
+    }
+    for username in usernames:
+        resulting_profiles[username] = set(target_permissions)
+    if not any("permissions.manage" in permissions
+               for permissions in resulting_profiles.values()):
+        conn.close()
+        raise HTTPException(status_code=400, detail="系统必须保留至少一个“管理用户权限”的账号")
+
+    changed = []
+    for row in rows:
+        old_permissions = _user_permissions(conn, row["username"], row["role"])
+        new_role = target_role or row["role"]
+        new_unit = (target_unit if target_role == "branch"
+                    else (None if target_role == "group" else row["unit"]))
+        old = {"role": row["role"], "unit": row["unit"],
+               "permissions": old_permissions}
+        new = {"role": new_role, "unit": new_unit,
+               "permissions": target_permissions}
+        if old == new:
+            continue
+        conn.execute("UPDATE users SET role=?,unit=? WHERE username=?",
+                     (new_role, new_unit, row["username"]))
+        conn.execute(
+            """INSERT INTO user_permission_profiles(username,permissions,updated_at)
+               VALUES (?,?,?)
+               ON CONFLICT(username) DO UPDATE SET
+                 permissions=excluded.permissions,updated_at=excluded.updated_at""",
+            (row["username"], json.dumps(target_permissions, ensure_ascii=False), now_str()))
+        log_op(conn, user, "user_permission", "permission", "用户", None,
+               row["username"], description="批量修改用户权限", old=old, new=new)
+        changed.append(row["username"])
+    conn.commit()
+    conn.close()
+
+    # 内存会话同步更新，使权限变更无需重新登录即可生效。
+    for session_user in SESSIONS.values():
+        if session_user["username"] in usernames:
+            row = next(item for item in rows
+                       if item["username"] == session_user["username"])
+            session_user["role"] = target_role or row["role"]
+            session_user["unit"] = (
+                target_unit if target_role == "branch"
+                else (None if target_role == "group" else row["unit"]))
+            session_user["permissions"] = target_permissions
+    return {"ok": True, "selected": len(usernames), "changed": len(changed),
+            "usernames": changed, "me": user}
+
+
 # ---------------------------------------------------------------- 看板
 
 @app.get("/api/dashboard")
 def dashboard(user=Depends(current_user)):
+    require_permission(user, "dashboard.view")
     conn = get_conn()
     scope = ""
     params = []
@@ -296,6 +537,7 @@ def dashboard(user=Depends(current_user)):
 @app.get("/api/dashboard/severe-over")
 def severe_over_list(user=Depends(current_user), period: Optional[str] = None):
     """最近账期（或指定账期）严重超套的号码明细，关联实名卡带出使用人/主管单位。"""
+    require_permission(user, "dashboard.view")
     conn = get_conn()
     if not period:
         period = conn.execute("SELECT MAX(period) p FROM bills").fetchone()["p"]
@@ -367,6 +609,186 @@ ADMIN_FIELDS = [
 # 允许在申请 payload 中存储/编辑的键
 APP_PAYLOAD_KEYS = [f for f, _ in APPLICANT_FIELDS] + [f for f, _ in ADMIN_FIELDS]
 
+# 批量新增模板只包含申请人填写内容；管理员字段在申请审批页补齐。
+NEW_APPLICANT_REQUIRED = [
+    ("user_name", "使用人姓名"), ("id_card", "身份证号"),
+    ("user_unit", "现单位/部门"), ("business_scene", "业务场景"),
+    ("continuity", "通信连续性要求"), ("is_unit_device", "是否单位配发设备"),
+]
+NEW_ADMIN_REQUIRED = ADMIN_FIELDS
+COMMON_ADMIN_REQUIRED = [
+    ("app_category", "申请类别"), ("apply_dept", "申请部门"),
+    ("submit_applicant", "申请人(经办)"),
+]
+
+
+def _clean_text(value):
+    return value.strip() if isinstance(value, str) else value
+
+
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９Ｘｘ", "0123456789XX")
+_NAME_SEPARATORS = set(" ·•.'’-－")
+_TEXT_LIMITS = {
+    "user_unit": ("现单位/部门", 100),
+    "position": ("职务", 50),
+    "business_scene": ("业务场景", 500),
+    "device_model": ("绑定设备型号", 100),
+    "device_no": ("绑定设备编号", 100),
+    "device_location": ("绑定设备地点", 200),
+    "apply_dept": ("申请部门", 100),
+    "submit_applicant": ("申请人(经办)", 50),
+    "access_category": ("访问系统类别", 50),
+    "access_system": ("访问系统", 200),
+    "operator": ("运营商", 30),
+    "package": ("资费套餐", 100),
+}
+
+
+def _normalize_id_card(value):
+    return re.sub(r"\s+", "", str(value or "").translate(_FULLWIDTH_DIGITS)).upper()
+
+
+def _validate_person_name(value, label="使用人姓名"):
+    """姓名允许中文、各语种字母、空格和常见姓名连接符，不允许数字/其他符号。"""
+    name = re.sub(r"\s+", " ", str(value or "").strip())
+    if not name:
+        return None
+    if len(name) > 30:
+        return f"{label}不能超过30个字符"
+    if not any(ch.isalpha() for ch in name):
+        return f"{label}必须包含文字，不能填写纯数字或符号"
+    invalid = [ch for ch in name if not ch.isalpha() and ch not in _NAME_SEPARATORS]
+    if invalid:
+        return f"{label}只能包含中文、英文字母、空格或姓名连接符，不能包含数字及其他符号"
+    return None
+
+
+def _validate_id_card(value):
+    """校验中国大陆18位身份证：格式、出生日期和校验码。"""
+    identity = _normalize_id_card(value)
+    if not identity:
+        return None
+    if not re.fullmatch(r"\d{17}[\dX]", identity):
+        return "身份证号格式不正确（应为18位，末位可为X）"
+    if identity[:6] == "000000":
+        return "身份证号行政区划码无效"
+    try:
+        birthday = datetime.strptime(identity[6:14], "%Y%m%d").date()
+    except ValueError:
+        return "身份证号中的出生日期无效"
+    today = date.today()
+    if birthday > today:
+        return "身份证号中的出生日期不能晚于今天"
+    age = today.year - birthday.year - ((today.month, today.day) < (birthday.month, birthday.day))
+    if age > 120:
+        return "身份证号中的出生日期超出合理范围"
+    weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+    checks = "10X98765432"
+    expected = checks[sum(int(n) * w for n, w in zip(identity[:17], weights)) % 11]
+    if identity[-1] != expected:
+        return "身份证号校验码不正确"
+    return None
+
+
+def _normalize_mobile(value):
+    return phone_import.clean_phone(value)
+
+
+def _validate_mobile(value, label="联系电话", required=False):
+    raw = str(value or "").strip()
+    if not raw:
+        return f"{label}不能为空" if required else None
+    if not _normalize_mobile(raw):
+        return f"{label}格式不正确（应为11位中国大陆手机号）"
+    return None
+
+
+def _normalize_application_payload(payload):
+    cleaned = {}
+    for key, value in (payload or {}).items():
+        if isinstance(value, str):
+            value = value.strip()
+        cleaned[key] = value
+    if cleaned.get("user_name"):
+        cleaned["user_name"] = re.sub(r"\s+", " ", str(cleaned["user_name"]))
+    if cleaned.get("id_card"):
+        cleaned["id_card"] = _normalize_id_card(cleaned["id_card"])
+    if cleaned.get("phone"):
+        cleaned["phone"] = _normalize_mobile(cleaned["phone"]) or cleaned["phone"]
+    return cleaned
+
+
+def _active_new_application_by_identity(conn, apply_unit, identity, exclude_id=None):
+    """查找同单位、同身份证的未办结新增申请，避免重复手填或重复导入。"""
+    identity = _normalize_id_card(identity)
+    if not identity:
+        return None
+    sql = """SELECT id,app_no,payload FROM applications
+             WHERE app_type='new' AND apply_unit=?
+               AND status IN ('draft','submitted','pending_oa')"""
+    params = [apply_unit]
+    if exclude_id:
+        sql += " AND id<>?"
+        params.append(exclude_id)
+    for row in conn.execute(sql, params).fetchall():
+        if _normalize_id_card(json.loads(row["payload"] or "{}").get("id_card")) == identity:
+            return row
+    return None
+
+
+def _validate_application_payload(app_type, payload, contact_phone=None, reason=None,
+                                  require_admin=False):
+    """返回申请字段错误列表。提交 OA 前由后端统一把关，前端校验只作提示。"""
+    payload = payload or {}
+    errors = []
+    required = list(NEW_APPLICANT_REQUIRED) if app_type == "new" else []
+    if require_admin:
+        required += NEW_ADMIN_REQUIRED if app_type == "new" else COMMON_ADMIN_REQUIRED
+    for field, label in required:
+        value = _clean_text(payload.get(field))
+        if value in (None, ""):
+            errors.append(f"{label}不能为空")
+
+    if payload.get("user_name"):
+        name_error = _validate_person_name(payload.get("user_name"))
+        if name_error:
+            errors.append(name_error)
+    if payload.get("id_card"):
+        id_error = _validate_id_card(payload.get("id_card"))
+        if id_error:
+            errors.append(id_error)
+    mobile_error = _validate_mobile(contact_phone)
+    if mobile_error:
+        errors.append(mobile_error)
+    if payload.get("phone"):
+        phone_error = _validate_mobile(payload.get("phone"), "电话号")
+        if phone_error:
+            errors.append(phone_error)
+    for field, (label, limit) in _TEXT_LIMITS.items():
+        value = str(payload.get(field) or "")
+        if len(value) > limit:
+            errors.append(f"{label}不能超过{limit}个字符")
+        if "\x00" in value:
+            errors.append(f"{label}不能包含空字符")
+    reason_text = str(reason or "")
+    if len(reason_text) > 500:
+        errors.append("申请事由不能超过500个字符")
+    if "\x00" in reason_text:
+        errors.append("申请事由不能包含空字符")
+    continuity = str(payload.get("continuity") or "").strip()
+    if continuity and continuity not in ("高", "中", "低"):
+        errors.append("通信连续性要求只能填写高、中或低")
+    is_unit_device = str(payload.get("is_unit_device") or "").strip()
+    if is_unit_device and is_unit_device not in ("是", "否"):
+        errors.append("是否单位配发设备只能填写是或否")
+    if is_unit_device == "是" and not str(payload.get("device_model") or "").strip():
+        errors.append("单位配发设备时，绑定设备型号不能为空")
+    category_map = {"new": "新增", "change": "变更", "suspend": "停机保号", "cancel": "销号"}
+    category = str(payload.get("app_category") or "").strip()
+    if require_admin and category and category != category_map.get(app_type):
+        errors.append(f"申请类别应为“{category_map.get(app_type)}”")
+    return errors
+
 
 class RealnameCard(BaseModel):
     operator: Optional[str] = None
@@ -408,6 +830,7 @@ def list_realname(
     sort: str = "id",
     order: str = "desc",
 ):
+    require_permission(user, "realname.view")
     where, params = [], []
     branch_scope(user, params, where)
     if status:
@@ -433,9 +856,26 @@ def list_realname(
         f"SELECT * FROM realname_cards{wsql} ORDER BY {sort} {order} LIMIT ? OFFSET ?",
         params + [size, offset],
     ).fetchall()
+    items = [dict(row) for row in rows]
+    if items:
+        ids = [item["id"] for item in items]
+        active_rows = conn.execute(
+            f"""SELECT target_card_id,app_no,app_type,status,batch_no
+                FROM applications
+                WHERE target_card_id IN ({','.join('?' * len(ids))})
+                  AND status IN ('draft','submitted','pending_oa')
+                ORDER BY id DESC""",
+            ids,
+        ).fetchall()
+        active_by_card = {}
+        for active in active_rows:
+            active_by_card.setdefault(active["target_card_id"], dict(active))
+        for item in items:
+            active = active_by_card.get(item["id"])
+            item["pending_application"] = active
     conn.close()
     return {"total": total, "page": page, "size": size,
-            "items": [dict(r) for r in rows]}
+            "items": items}
 
 
 def _rn_phone_dup(conn, phone, exclude_id=None):
@@ -461,6 +901,8 @@ def _rn_dup_msg(dup):
 
 @app.post("/api/realname")
 def create_realname(card: RealnameCard, user=Depends(current_user)):
+    require_permission(user, "realname.apply")
+    raise HTTPException(status_code=409, detail="实名卡新增必须通过申请审批页提交 OA")
     data = card.dict()
     if user["role"] == "branch":
         data["manage_unit"] = user["unit"]  # 强制归属本单位
@@ -491,6 +933,8 @@ def _load_rn(conn, card_id):
 
 @app.put("/api/realname/{card_id}")
 def update_realname(card_id: int, card: RealnameCard, user=Depends(current_user)):
+    require_permission(user, "realname.apply")
+    raise HTTPException(status_code=409, detail="实名卡变更必须发起 OA 申请")
     conn = get_conn()
     row = _load_rn(conn, card_id)
     if user["role"] == "branch" and row["manage_unit"] != user["unit"]:
@@ -518,6 +962,8 @@ def update_realname(card_id: int, card: RealnameCard, user=Depends(current_user)
 
 @app.delete("/api/realname/{card_id}")
 def delete_realname(card_id: int, user=Depends(current_user)):
+    require_permission(user, "realname.apply")
+    raise HTTPException(status_code=409, detail="实名卡销卡必须发起 OA 申请")
     conn = get_conn()
     row = _load_rn(conn, card_id)
     if user["role"] == "branch" and row["manage_unit"] != user["unit"]:
@@ -538,6 +984,8 @@ class BatchDeleteReq(BaseModel):
 
 @app.post("/api/realname/batch-delete")
 def batch_delete_realname(req: BatchDeleteReq, user=Depends(current_user)):
+    require_permission(user, "realname.apply")
+    raise HTTPException(status_code=409, detail="实名卡批量删除已停用，请逐卡发起销卡 OA 申请")
     if user["role"] != "group":
         raise HTTPException(status_code=403, detail="仅集团管理员可批量删除")
     ids = [int(i) for i in req.ids][:500]
@@ -556,7 +1004,7 @@ def batch_delete_realname(req: BatchDeleteReq, user=Depends(current_user)):
 
 @app.post("/api/iot/batch-delete")
 def batch_delete_iot(req: BatchDeleteReq, user=Depends(current_user)):
-    require_group(user)
+    require_permission(user, "iot.manage")
     ids = [int(i) for i in req.ids][:500]
     if not ids:
         raise HTTPException(status_code=400, detail="未选择记录")
@@ -573,6 +1021,7 @@ def batch_delete_iot(req: BatchDeleteReq, user=Depends(current_user)):
 
 @app.get("/api/realname/{card_id}/bills")
 def realname_bills(card_id: int, user=Depends(current_user)):
+    require_permission(user, "bills.view")
     conn = get_conn()
     row = _load_rn(conn, card_id)
     phone = re.sub(r"\D", "", row["phone"] or "")
@@ -617,6 +1066,7 @@ def list_iot(
     sort: str = "id",
     order: str = "desc",
 ):
+    require_permission(user, "iot.view")
     where, params = [], []
     if sim_status:
         where.append("sim_status = ?"); params.append(sim_status)
@@ -670,7 +1120,7 @@ def _iot_dup(conn, data, exclude_id=None):
 
 @app.post("/api/iot")
 def create_iot(card: IotCard, user=Depends(current_user)):
-    require_group(user)
+    require_permission(user, "iot.manage")
     data = card.dict()
     cols = ",".join(IOT_FIELDS + ["updated_at"])
     ph = ",".join(["?"] * (len(IOT_FIELDS) + 1))
@@ -693,7 +1143,7 @@ def create_iot(card: IotCard, user=Depends(current_user)):
 
 @app.put("/api/iot/{card_id}")
 def update_iot(card_id: int, card: IotCard, user=Depends(current_user)):
-    require_group(user)
+    require_permission(user, "iot.manage")
     data = card.dict()
     sets = ",".join([f"{f}=?" for f in IOT_FIELDS]) + ",updated_at=?"
     vals = [data.get(f) for f in IOT_FIELDS] + [now_str(), card_id]
@@ -718,7 +1168,7 @@ def update_iot(card_id: int, card: IotCard, user=Depends(current_user)):
 
 @app.delete("/api/iot/{card_id}")
 def delete_iot(card_id: int, user=Depends(current_user)):
-    require_group(user)
+    require_permission(user, "iot.manage")
     conn = get_conn()
     row = conn.execute("SELECT * FROM iot_cards WHERE id=?", (card_id,)).fetchone()
     conn.execute("DELETE FROM iot_cards WHERE id=?", (card_id,))
@@ -733,14 +1183,33 @@ def delete_iot(card_id: int, user=Depends(current_user)):
 
 # ================================================================ 申请—审批工作流
 
-APP_TYPE_CN = {"new": "新增", "change": "变更", "cancel": "注销"}
+APP_TYPE_CN = {"new": "新增", "change": "变更", "suspend": "停机", "cancel": "销号"}
 
 
 class AppCreate(BaseModel):
     app_type: str
     target_card_id: Optional[int] = None
     payload: Optional[dict] = None
+    contact_phone: Optional[str] = None
     reason: Optional[str] = None
+
+
+class BatchCardApplicationReq(BaseModel):
+    card_ids: list
+    app_type: str
+    payload_patch: Optional[dict] = None
+    apply_dept: str
+    submit_applicant: str
+    reason: str
+
+
+BATCH_CHANGE_FIELDS = {
+    "operator": "运营商",
+    "package": "固定套餐",
+    "access_system": "访问系统",
+    "business_scene": "业务场景",
+    "remark": "备注",
+}
 
 
 class ReviewReq(BaseModel):
@@ -784,7 +1253,7 @@ def _apply_application(conn, app, user):
                f'{data.get("user_name") or ""}（待开卡）',
                description=f'审批通过·新增开卡，待补号码（申请单 {app["app_no"]}）', new=data)
         return cid
-    # change / cancel 需要目标卡
+    # change / suspend / cancel 需要目标卡
     row = conn.execute("SELECT * FROM realname_cards WHERE id=?", (app["target_card_id"],)).fetchone()
     if not row:
         raise HTTPException(status_code=400, detail="目标卡已不存在，无法执行")
@@ -807,6 +1276,15 @@ def _apply_application(conn, app, user):
                f'{data.get("user_name") or ""} {data.get("phone") or ""}',
                description=f'审批通过·变更（申请单 {app["app_no"]}）', old=old, new=data)
         return row["id"]
+    if atype == "suspend":
+        conn.execute("UPDATE realname_cards SET status='已停机',updated_at=? WHERE id=?",
+                     (now_str(), row["id"]))
+        _write_change_record(conn, old.get("phone"), old["status"], "已停机", "停机", app)
+        log_op(conn, user, "application", "approve", "实名制卡", row["id"],
+               f'{old.get("user_name") or ""} {old.get("phone") or ""}',
+               description=f'审批通过·停机（申请单 {app["app_no"]}）', old=old,
+               new={"status": "已停机"})
+        return row["id"]
     if atype == "cancel":
         conn.execute("UPDATE realname_cards SET status='已注销',updated_at=? WHERE id=?",
                      (now_str(), row["id"]))
@@ -821,15 +1299,28 @@ def _apply_application(conn, app, user):
 
 @app.post("/api/applications")
 def create_application(req: AppCreate, user=Depends(current_user)):
+    require_permission(user, "realname.apply")
     if req.app_type not in APP_TYPE_CN:
         raise HTTPException(status_code=400, detail="申请类型不正确")
-    payload = req.payload or {}
+    payload = _normalize_application_payload(req.payload or {})
+    contact_phone = _normalize_mobile(req.contact_phone) or (req.contact_phone or "").strip() or None
     apply_unit = user["unit"] if user["role"] == "branch" else (payload.get("manage_unit") or "集团")
     conn = get_conn()
-    # 校验
+    # 新增申请先进入申请审批页，由负责人补齐管理员字段后再批量送 OA。
     if req.app_type == "new":
-        if not payload.get("phone") or not payload.get("user_name"):
-            conn.close(); raise HTTPException(status_code=400, detail="新增申请需填写电话号和使用人")
+        if user["role"] == "group" and apply_unit not in _known_units(conn):
+            conn.close()
+            raise HTTPException(status_code=400, detail="请选择有效的申请单位")
+        errors = _validate_application_payload("new", payload, contact_phone, req.reason)
+        if errors:
+            conn.close()
+            raise HTTPException(status_code=400, detail="；".join(errors))
+        duplicate = _active_new_application_by_identity(
+            conn, apply_unit, payload.get("id_card"))
+        if duplicate:
+            conn.close()
+            raise HTTPException(status_code=409,
+                                detail=f'该身份证已有未办结申请 {duplicate["app_no"]}')
     else:
         if not req.target_card_id:
             conn.close(); raise HTTPException(status_code=400, detail="变更/注销申请需指定目标卡")
@@ -839,26 +1330,191 @@ def create_application(req: AppCreate, user=Depends(current_user)):
         if user["role"] == "branch" and row["manage_unit"] != user["unit"]:
             conn.close(); raise HTTPException(status_code=403, detail="只能对本单位的卡发起申请")
         apply_unit = row["manage_unit"] or apply_unit
+        active = conn.execute(
+            """SELECT app_no FROM applications
+               WHERE target_card_id=? AND status IN ('draft','submitted','pending_oa')
+               ORDER BY id DESC LIMIT 1""",
+            (req.target_card_id,),
+        ).fetchone()
+        if active:
+            conn.close()
+            raise HTTPException(status_code=409,
+                                detail=f'该号码已有未办结申请 {active["app_no"]}')
+        errors = _validate_application_payload(req.app_type, payload, contact_phone,
+                                               req.reason, require_admin=True)
+        if errors:
+            conn.close()
+            raise HTTPException(status_code=400, detail="；".join(errors))
     app_no = gen_app_no(conn)
+    app_status = "draft"
+    source = "manager" if req.app_type == "new" else "batch_manager"
+    batch_no = None if req.app_type == "new" else gen_batch_no(conn)
     cur = conn.execute(
         """INSERT INTO applications
-           (app_no,app_type,status,apply_unit,applicant,applicant_display,
-            target_card_id,payload,reason,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (app_no, req.app_type, "submitted", apply_unit, user["username"], user["display"],
-         req.target_card_id, json.dumps(payload, ensure_ascii=False), req.reason,
+           (app_no,app_type,status,source,apply_unit,applicant,applicant_display,
+            target_card_id,contact_phone,payload,reason,batch_no,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (app_no, req.app_type, app_status, source, apply_unit, user["username"],
+         payload.get("user_name") or user["display"], req.target_card_id,
+         contact_phone,
+         json.dumps(payload, ensure_ascii=False), (req.reason or "").strip() or None, batch_no,
          now_str(), now_str()),
     )
     aid = cur.lastrowid
     log_op(conn, user, "application", "submit", "申请单", aid, app_no,
            description=f'提交{APP_TYPE_CN[req.app_type]}申请')
     conn.commit()
-    # 自动推送到 OA 发起审批流程
-    ok, info = _push_app_to_oa(conn, aid)
+    conn.close()
+    return {"id": aid, "app_no": app_no, "ok": True, "status": "draft",
+            "batch_no": batch_no, "oa_pushed": False,
+            "oa_info": "已保存草稿，待复核后提交OA"}
+
+
+@app.post("/api/applications/batch-cards")
+def create_batch_card_application(req: BatchCardApplicationReq,
+                                  user=Depends(current_user)):
+    """管理员从实名卡台账勾选多人，并按管理单位保存为待复核草稿。"""
+    require_permission(user, "realname.apply")
+    require_permission(user, "applications.manage")
+    if req.app_type not in ("change", "suspend", "cancel"):
+        raise HTTPException(status_code=400, detail="批量申请仅支持变更、停机或销卡")
+    try:
+        card_ids = list(dict.fromkeys(int(value) for value in (req.card_ids or [])))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="号码选择数据不正确")
+    if not card_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个号码")
+    if len(card_ids) > 100:
+        raise HTTPException(status_code=400, detail="单次批量申请最多选择100个号码")
+
+    apply_dept = (req.apply_dept or "").strip()
+    submit_applicant = (req.submit_applicant or "").strip()
+    reason = (req.reason or "").strip()
+    missing = []
+    if not apply_dept:
+        missing.append("申请部门")
+    if not submit_applicant:
+        missing.append("申请人(经办)")
+    if not reason:
+        missing.append("申请事由")
+    if missing:
+        raise HTTPException(status_code=400, detail="请填写：" + "、".join(missing))
+
+    patch = {}
+    unknown = []
+    for key, value in (req.payload_patch or {}).items():
+        if key not in BATCH_CHANGE_FIELDS:
+            unknown.append(str(key))
+            continue
+        if isinstance(value, dict) and value.get("clear") is True:
+            patch[key] = None
+            continue
+        cleaned = _clean_text(value)
+        if cleaned not in (None, ""):
+            patch[key] = cleaned
+    if unknown:
+        raise HTTPException(status_code=400, detail="包含不允许批量变更的字段：" +
+                            "、".join(unknown))
+    if req.app_type == "change" and not patch:
+        raise HTTPException(status_code=400, detail="批量变更至少填写一项统一变更内容")
+    if req.app_type != "change" and patch:
+        raise HTTPException(status_code=400, detail="停机或销卡申请不能包含变更字段")
+
+    conn = get_conn()
+    placeholders = ",".join("?" * len(card_ids))
+    rows = conn.execute(
+        f"SELECT * FROM realname_cards WHERE id IN ({placeholders})", card_ids
+    ).fetchall()
+    if len(rows) != len(card_ids):
+        found = {row["id"] for row in rows}
+        conn.close()
+        raise HTTPException(status_code=404, detail="部分号码不存在：" +
+                            "、".join(str(cid) for cid in card_ids if cid not in found))
+    by_id = {row["id"]: row for row in rows}
+    rows = [by_id[cid] for cid in card_ids]
+
+    if user["role"] == "branch" and any(
+            row["manage_unit"] != user["unit"] for row in rows):
+        conn.close()
+        raise HTTPException(status_code=403, detail="只能为本单位号码发起批量申请")
+    invalid = []
+    for row in rows:
+        status = row["status"] or ""
+        if status in ("待开卡", "已注销"):
+            invalid.append(f'{row["user_name"] or ""} {row["phone"] or "（待补）"}（{status}）')
+        elif req.app_type == "suspend" and status == "已停机":
+            invalid.append(f'{row["user_name"] or ""} {row["phone"] or ""}（已停机）')
+    if invalid:
+        conn.close()
+        raise HTTPException(status_code=400, detail="以下号码不适合当前批量申请：" +
+                            "、".join(invalid[:10]))
+
+    active = conn.execute(
+        f"""SELECT target_card_id,app_no FROM applications
+            WHERE target_card_id IN ({placeholders})
+              AND status IN ('draft','submitted','pending_oa')""",
+        card_ids,
+    ).fetchall()
+    if active:
+        pending_by_card = {row["target_card_id"]: row["app_no"] for row in active}
+        names = [
+            f'{by_id[cid]["user_name"] or ""} {by_id[cid]["phone"] or ""}'
+            f'（已有申请 {pending_by_card[cid]}）'
+            for cid in card_ids if cid in pending_by_card
+        ]
+        conn.close()
+        raise HTTPException(status_code=409, detail="以下号码已有未办结申请：" +
+                            "、".join(names[:10]))
+
+    category = {"change": "变更", "suspend": "停机保号", "cancel": "销号"}[req.app_type]
+    rows_by_unit = {}
+    for row in rows:
+        apply_unit = str(row["manage_unit"] or "").strip() or (user.get("unit") or "集团")
+        rows_by_unit.setdefault(apply_unit, []).append(row)
+
+    batches = []
+    for apply_unit, unit_rows in rows_by_unit.items():
+        batch_no = gen_batch_no(conn)
+        batch_dept = apply_unit if len(rows_by_unit) > 1 else apply_dept
+        app_ids, app_nos = [], []
+        for row in unit_rows:
+            payload = {
+                "app_category": category,
+                "apply_dept": batch_dept,
+                "submit_applicant": submit_applicant,
+            }
+            if req.app_type == "change":
+                payload.update({field: row[field] for field in RN_FIELDS})
+                payload.update(patch)
+            app_no = gen_app_no(conn)
+            cur = conn.execute(
+                """INSERT INTO applications
+                   (app_no,app_type,status,source,apply_unit,applicant,applicant_display,
+                    target_card_id,payload,reason,batch_no,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (app_no, req.app_type, "draft", "batch_manager", apply_unit,
+                 user["username"], row["user_name"] or user["display"], row["id"],
+                 json.dumps(payload, ensure_ascii=False), reason, batch_no,
+                 now_str(), now_str()),
+            )
+            log_op(conn, user, "application", "create", "申请单", cur.lastrowid, app_no,
+                   description=f'保存多人{category}申请草稿（批次 {batch_no}，'
+                               f'{row["user_name"] or ""} {row["phone"] or ""}）')
+            app_ids.append(cur.lastrowid)
+            app_nos.append(app_no)
+        batches.append({
+            "batch_no": batch_no, "apply_unit": apply_unit,
+            "count": len(app_ids), "app_ids": app_ids, "app_nos": app_nos,
+            "status": "draft",
+        })
+
     conn.commit()
     conn.close()
-    return {"id": aid, "app_no": app_no, "ok": True,
-            "oa_pushed": ok, "oa_info": info}
+    return {
+        "ok": True, "count": len(card_ids), "batch_count": len(batches),
+        "batch_no": batches[0]["batch_no"] if len(batches) == 1 else None,
+        "batches": batches, "status": "draft",
+    }
 
 
 # ---------------------------------------------------------------- 公开开卡申请（免登录）
@@ -866,7 +1522,7 @@ def create_application(req: AppCreate, user=Depends(current_user)):
 def _known_units(conn):
     """可选的「所属分公司」列表：分公司账号 + 台账中出现过的主管单位，去重排序。"""
     a = [r[0] for r in conn.execute(
-        "SELECT username FROM users WHERE role='branch'").fetchall()]
+        "SELECT unit FROM users WHERE role='branch' AND unit IS NOT NULL AND unit<>''").fetchall()]
     b = [r[0] for r in conn.execute(
         "SELECT DISTINCT manage_unit FROM realname_cards "
         "WHERE manage_unit IS NOT NULL AND manage_unit<>''").fetchall()]
@@ -901,7 +1557,7 @@ class PublicApply(BaseModel):
 @app.post("/api/public/apply")
 def public_apply(req: PublicApply):
     """公开：开卡人自助提交新增开卡申请，落为「待提交」，等本单位负责人合并推 OA。"""
-    name = (req.user_name or "").strip()
+    name = re.sub(r"\s+", " ", (req.user_name or "").strip())
     unit = (req.manage_unit or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="请填写使用人姓名")
@@ -915,7 +1571,7 @@ def public_apply(req: PublicApply):
     if unit not in _known_units(conn):
         conn.close(); raise HTTPException(status_code=400, detail="所属分公司不在名单内，请重新选择")
     s = lambda v: (v or "").strip() or None
-    payload = {
+    payload = _normalize_application_payload({
         "user_name": name,
         "id_card": s(req.id_card),
         "user_unit": s(req.user_unit),
@@ -927,7 +1583,17 @@ def public_apply(req: PublicApply):
         "device_model": dev_model if is_unit_device == "是" else None,
         "device_no": s(req.device_no) if is_unit_device == "是" else None,
         "device_location": s(req.device_location) if is_unit_device == "是" else None,
-    }
+    })
+    contact_phone = _normalize_mobile(req.contact_phone) or (req.contact_phone or "").strip() or None
+    errors = _validate_application_payload("new", payload, contact_phone, req.reason)
+    if errors:
+        conn.close()
+        raise HTTPException(status_code=400, detail="；".join(errors))
+    duplicate = _active_new_application_by_identity(conn, unit, payload.get("id_card"))
+    if duplicate:
+        conn.close()
+        raise HTTPException(status_code=409,
+                            detail=f'该身份证已有未办结申请 {duplicate["app_no"]}')
     app_no = gen_app_no(conn)
     cur = conn.execute(
         """INSERT INTO applications
@@ -935,7 +1601,7 @@ def public_apply(req: PublicApply):
             contact_phone,payload,reason,created_at,updated_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (app_no, "new", "draft", "public", unit, "(开卡人自助)", name,
-         (req.contact_phone or "").strip() or None,
+         contact_phone,
          json.dumps(payload, ensure_ascii=False), (req.reason or "").strip() or None,
          now_str(), now_str()))
     aid = cur.lastrowid
@@ -952,13 +1618,18 @@ def _oa_form_items(app_row, payload, conn):
     """把申请内容整理成 [{label, value}] 给 OA 展示。"""
     label = dict((f, cn) for f, cn in RN_EXPORT)
     items = []
-    if app_row["app_type"] in ("change", "cancel") and app_row["target_card_id"]:
+    for field, cn in ADMIN_FIELDS:
+        value = payload.get(field)
+        if value not in (None, ""):
+            items.append({"label": cn, "value": str(value)})
+    if app_row["app_type"] in ("change", "suspend", "cancel") and app_row["target_card_id"]:
         t = conn.execute("SELECT * FROM realname_cards WHERE id=?",
                          (app_row["target_card_id"],)).fetchone()
         if t:
             items.append({"label": "目标卡", "value": f'{t["user_name"] or ""} {t["phone"] or ""}'})
-    if app_row["app_type"] == "cancel":
-        items.append({"label": "申请内容", "value": "注销该卡"})
+    if app_row["app_type"] in ("suspend", "cancel"):
+        items.append({"label": "申请内容",
+                      "value": "停机保号" if app_row["app_type"] == "suspend" else "销号"})
     else:
         for f, cn in RN_EXPORT:
             v = payload.get(f)
@@ -973,6 +1644,11 @@ def _push_app_to_oa(conn, app_id):
     if not app_row:
         return False, "申请单不存在"
     payload = json.loads(app_row["payload"] or "{}")
+    errors = _validate_application_payload(
+        app_row["app_type"], payload, app_row["contact_phone"], app_row["reason"],
+        require_admin=True)
+    if errors:
+        return False, "提交 OA 前请补齐：" + "；".join(errors)
     title = f'通讯卡{APP_TYPE_CN.get(app_row["app_type"], "")}申请 · {app_row["apply_unit"] or ""} · {app_row["app_no"]}'
     ok, info = oa_adapter.push_application(
         title=title, source_no=app_row["app_no"],
@@ -995,20 +1671,128 @@ def _push_app_to_oa(conn, app_id):
     return ok, info
 
 
+def _push_application_batch_to_oa(conn, rows, user):
+    """把同批次的多人变更/停机/销卡申请合并为一条 OA 流程。"""
+    rows = list(rows or [])
+    if not rows:
+        return False, "批次中没有申请单"
+    app_types = {row["app_type"] for row in rows}
+    units = {row["apply_unit"] or "" for row in rows}
+    batch_nos = {row["batch_no"] or "" for row in rows}
+    if len(app_types) != 1 or len(units) != 1 or len(batch_nos) != 1:
+        return False, "批次申请的类型、单位或批次号不一致"
+    app_type = next(iter(app_types))
+    apply_unit = next(iter(units))
+    batch_no = next(iter(batch_nos))
+    if app_type not in ("change", "suspend", "cancel") or not batch_no:
+        return False, "该申请不是可合并推送的多人批次"
+
+    validation_errors = []
+    parsed = []
+    for row in rows:
+        payload = json.loads(row["payload"] or "{}")
+        errors = _validate_application_payload(
+            app_type, payload, row["contact_phone"], row["reason"], require_admin=True)
+        if errors:
+            validation_errors.append(
+                f'{row["app_no"]}：' + "、".join(errors))
+        target = conn.execute(
+            "SELECT * FROM realname_cards WHERE id=?", (row["target_card_id"],)
+        ).fetchone()
+        if not target:
+            validation_errors.append(f'{row["app_no"]}：目标卡已不存在')
+        parsed.append((row, payload, target))
+    if validation_errors:
+        return False, "提交 OA 前请处理：" + "；".join(validation_errors)
+
+    category = APP_TYPE_CN[app_type]
+    first_payload = parsed[0][1]
+    form_items = [
+        {"label": "申请事项", "value": f"实名通讯卡批量{category} · 共 {len(rows)} 人"},
+        {"label": "申请类别", "value": first_payload.get("app_category") or category},
+        {"label": "申请部门", "value": first_payload.get("apply_dept") or apply_unit},
+        {"label": "申请人(经办)", "value": first_payload.get("submit_applicant") or user["display"]},
+    ]
+    field_labels = dict(RN_EXPORT)
+    for index, (row, payload, target) in enumerate(parsed, 1):
+        name = target["user_name"] or row["applicant_display"] or ""
+        phone = target["phone"] or "（无号码）"
+        form_items.append({
+            "label": f"第{index}人",
+            "value": f'{name} · {phone}（{row["app_no"]}）',
+        })
+        if target["user_unit"]:
+            form_items.append({"label": "使用人单位", "value": target["user_unit"]})
+        form_items.append({"label": "当前状态", "value": target["status"] or ""})
+        if app_type == "change":
+            for field in BATCH_CHANGE_FIELDS:
+                before = target[field]
+                after = payload.get(field)
+                if str(before or "") != str(after or ""):
+                    form_items.append({
+                        "label": field_labels.get(field, BATCH_CHANGE_FIELDS[field]),
+                        "value": f'{before or "（空）"} → {after or "（空）"}',
+                    })
+        else:
+            form_items.append({
+                "label": "申请内容",
+                "value": "停机保号" if app_type == "suspend" else "销号",
+            })
+
+    title = f'通讯卡批量{category}申请 · {apply_unit} · {len(rows)}人 · {batch_no}'
+    reason = rows[0]["reason"] or f"批量{category}申请"
+    ok, info = oa_adapter.push_application(
+        title=title, source_no=batch_no,
+        applicant=user["display"] or user["username"],
+        apply_unit=apply_unit, form_items=form_items, reason=reason)
+    ids = [row["id"] for row in rows]
+    placeholders = ",".join("?" * len(ids))
+    if ok:
+        conn.execute(
+            f"""UPDATE applications SET status='pending_oa',oa_no=?,
+                oa_status='待OA审批',oa_pushed_at=?,oa_comment=NULL,updated_at=?
+                WHERE id IN ({placeholders})""",
+            [info, now_str(), now_str()] + ids,
+        )
+        for row in rows:
+            log_op(conn, user, "application", "push", "申请单", row["id"], row["app_no"],
+                   description=f'多人批次推送OA（批次 {batch_no}，流程单号 {info}）')
+    else:
+        conn.execute(
+            f"""UPDATE applications SET oa_comment=?,updated_at=?
+                WHERE id IN ({placeholders})""",
+            [f"推送OA失败：{info}", now_str()] + ids,
+        )
+    return ok, info
+
+
 @app.post("/api/applications/{app_id}/push-oa")
 def push_oa(app_id: int, user=Depends(current_user)):
     """推送失败后手动重推（申请单位或集团均可）。"""
+    require_permission(user, "applications.manage")
     conn = get_conn()
     row = _load_app(conn, app_id)
     if user["role"] == "branch" and row["apply_unit"] != user["unit"]:
         conn.close(); raise HTTPException(status_code=403, detail="无权操作")
     if row["status"] != "submitted":
         conn.close(); raise HTTPException(status_code=400, detail="该申请已推送或已办结")
-    ok, info = _push_app_to_oa(conn, app_id)
+    batch_rows = []
+    if row["batch_no"]:
+        batch_rows = conn.execute(
+            """SELECT * FROM applications
+               WHERE batch_no=? AND status='submitted' ORDER BY id""",
+            (row["batch_no"],),
+        ).fetchall()
+    if len(batch_rows) > 1 and row["app_type"] in ("change", "suspend", "cancel"):
+        ok, info = _push_application_batch_to_oa(conn, batch_rows, user)
+        count = len(batch_rows)
+    else:
+        ok, info = _push_app_to_oa(conn, app_id)
+        count = 1
     conn.commit(); conn.close()
     if not ok:
         raise HTTPException(status_code=502, detail=info)
-    return {"ok": True, "oa_no": info}
+    return {"ok": True, "oa_no": info, "count": count}
 
 
 class AppUpdateReq(BaseModel):
@@ -1020,6 +1804,7 @@ class AppUpdateReq(BaseModel):
 @app.put("/api/applications/{app_id}")
 def update_application(app_id: int, req: AppUpdateReq, user=Depends(current_user)):
     """管理员/负责人在提交 OA 前编辑「待提交」开卡申请（申请人信息 + 补充管理员字段）。"""
+    require_permission(user, "applications.manage")
     conn = get_conn()
     app = _load_app(conn, app_id)
     if app["status"] != "draft":
@@ -1028,25 +1813,38 @@ def update_application(app_id: int, req: AppUpdateReq, user=Depends(current_user
         conn.close(); raise HTTPException(status_code=403, detail="无权编辑该申请")
     old_payload = json.loads(app["payload"] or "{}")
     new_payload = dict(old_payload)
-    incoming = req.payload or {}
+    incoming = _normalize_application_payload(req.payload or {})
     for k in APP_PAYLOAD_KEYS:              # 只接受白名单字段
         if k in incoming:
             v = incoming[k]
             v = v.strip() if isinstance(v, str) else v
             new_payload[k] = v or None
-    un = new_payload.get("user_name")
-    if not (un.strip() if isinstance(un, str) else un):
-        conn.close(); raise HTTPException(status_code=400, detail="使用人姓名不能为空")
     # 非单位配发设备时清空设备信息
     if new_payload.get("is_unit_device") != "是":
         for k in ("device_model", "device_no", "device_location"):
             new_payload[k] = None
+    next_contact = app["contact_phone"] if req.contact_phone is None else (
+        _normalize_mobile(req.contact_phone) or req.contact_phone.strip() or None)
+    next_reason = app["reason"] if req.reason is None else req.reason.strip() or None
+    errors = _validate_application_payload(
+        app["app_type"], new_payload, next_contact, next_reason,
+        require_admin=app["app_type"] == "new")
+    if errors:
+        conn.close()
+        raise HTTPException(status_code=400, detail="；".join(errors))
+    if app["app_type"] == "new":
+        duplicate = _active_new_application_by_identity(
+            conn, app["apply_unit"], new_payload.get("id_card"), exclude_id=app_id)
+        if duplicate:
+            conn.close()
+            raise HTTPException(status_code=409,
+                                detail=f'该身份证已有未办结申请 {duplicate["app_no"]}')
     sets, params = ["payload=?", "applicant_display=?"], [
         json.dumps(new_payload, ensure_ascii=False), new_payload.get("user_name")]
     if req.contact_phone is not None:
-        sets.append("contact_phone=?"); params.append(req.contact_phone.strip() or None)
+        sets.append("contact_phone=?"); params.append(next_contact)
     if req.reason is not None:
-        sets.append("reason=?"); params.append(req.reason.strip() or None)
+        sets.append("reason=?"); params.append(next_reason)
     sets.append("updated_at=?"); params.append(now_str())
     params.append(app_id)
     conn.execute(f"UPDATE applications SET {','.join(sets)} WHERE id=?", params)
@@ -1054,6 +1852,202 @@ def update_application(app_id: int, req: AppUpdateReq, user=Depends(current_user
            description="提交OA前编辑开卡申请信息", old=old_payload, new=new_payload)
     conn.commit(); conn.close()
     return {"ok": True}
+
+
+BATCH_NEW_COLUMNS = [
+    ("user_name", "使用人姓名*", True),
+    ("id_card", "身份证号*", True),
+    ("user_unit", "现单位/部门*", True),
+    ("position", "职务", False),
+    ("business_scene", "业务场景*", True),
+    ("continuity", "通信连续性要求*", True),
+    ("is_unit_device", "是否单位配发设备*", True),
+    ("device_model", "绑定设备型号（单位配发时必填）", False),
+    ("device_no", "绑定设备编号", False),
+    ("device_location", "绑定设备地点", False),
+    ("contact_phone", "联系电话", False),
+    ("reason", "申请事由", False),
+]
+
+
+@app.get("/api/applications/new-template")
+def new_application_template(user=Depends(current_user)):
+    """负责人批量新增申请模板：只提供申请人需要填写的字段。"""
+    require_any_permission(user, "realname.apply", "applications.manage")
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from urllib.parse import quote
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "批量新增申请"
+    headers = [label for _, label, _ in BATCH_NEW_COLUMNS]
+    ws.append(headers)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:L1"
+    fill = PatternFill("solid", fgColor="DDEBFF")
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    widths = [16, 22, 24, 16, 28, 18, 20, 30, 22, 20, 18, 30]
+    for i, width in enumerate(widths, 1):
+        ws.column_dimensions[ws.cell(1, i).column_letter].width = width
+    ws.row_dimensions[1].height = 36
+    for row in range(2, 202):
+        ws.cell(row, 2).number_format = "@"
+        ws.cell(row, 11).number_format = "@"
+    continuity_dv = DataValidation(type="list", formula1='"高,中,低"', allow_blank=False)
+    device_dv = DataValidation(type="list", formula1='"是,否"', allow_blank=False)
+    ws.add_data_validation(continuity_dv); continuity_dv.add("F2:F201")
+    ws.add_data_validation(device_dv); device_dv.add("G2:G201")
+
+    guide = wb.create_sheet("填写说明")
+    guide.append(["说明", "内容"])
+    guide.append(["必填项", "标题带 * 的列必须填写；单位配发设备选择“是”时，绑定设备型号也必须填写。"])
+    guide.append(["身份证号", "须为18位身份证号；请将单元格设为文本，避免格式变化。"])
+    guide.append(["姓名", "只能填写中文、英文字母、空格或姓名连接符，不得填写数字及其他符号。"])
+    guide.append(["联系电话", "如填写，应为11位中国大陆手机号；支持空格、短横线或 +86 前缀，导入时会统一清洗。"])
+    guide.append(["校验方式", "系统逐行校验姓名、身份证日期及校验码、手机号、必填项、长度和重复身份证；任一行失败则整批不导入。"])
+    guide.append(["下拉字段", "通信连续性要求只能填高/中/低；是否单位配发设备只能填是/否。"])
+    guide.append(["管理员字段", "申请部门、经办人、访问系统、运营商、套餐等由负责人导入后在申请审批页补充。"])
+    guide.column_dimensions["A"].width = 18
+    guide.column_dimensions["B"].width = 88
+    for cell in guide[1]:
+        cell.font = Font(bold=True)
+        cell.fill = fill
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = quote("实名卡批量新增申请模板.xlsx")
+    return StreamingResponse(
+        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
+
+
+@app.post("/api/applications/import-new")
+async def import_new_applications(
+    user=Depends(current_user),
+    apply_unit: Optional[str] = Query(None),
+    file: UploadFile = File(...),
+):
+    """解析批量新增模板；全部行校验通过后，原子写入申请审批页的待提交列表。"""
+    require_permission(user, "applications.manage")
+    import openpyxl
+
+    content = await file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件不能超过10MB")
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True, read_only=True)
+        ws = wb["批量新增申请"] if "批量新增申请" in wb.sheetnames else wb.active
+    except Exception:
+        raise HTTPException(status_code=400, detail="无法读取文件，请上传下载的 .xlsx 模板")
+
+    conn = get_conn()
+    unit = user["unit"] if user["role"] == "branch" else (apply_unit or "").strip()
+    if not unit:
+        conn.close()
+        raise HTTPException(status_code=400, detail="集团管理员导入时必须选择申请单位")
+    if unit not in _known_units(conn):
+        conn.close()
+        raise HTTPException(status_code=400, detail="申请单位不在系统名单内")
+
+    norm = lambda value: re.sub(r"[\s*（）()]+", "", str(value or ""))
+    aliases = {norm(label): field for field, label, _ in BATCH_NEW_COLUMNS}
+    # 容忍用户删除“单位配发时必填”等提示字样。
+    aliases.update({
+        norm("绑定设备型号"): "device_model",
+        norm("使用人"): "user_name",
+    })
+    rows_iter = ws.iter_rows(values_only=True)
+    try:
+        header = next(rows_iter)
+    except StopIteration:
+        conn.close()
+        raise HTTPException(status_code=400, detail="文件为空")
+    fields = [aliases.get(norm(cell)) for cell in header]
+    required_headers = {f for f, _, required in BATCH_NEW_COLUMNS if required}
+    missing_headers = required_headers - {f for f in fields if f}
+    if missing_headers:
+        labels = dict((f, label.rstrip("*")) for f, label, _ in BATCH_NEW_COLUMNS)
+        conn.close()
+        raise HTTPException(status_code=400, detail="模板缺少必填列：" +
+                            "、".join(labels[f] for f in missing_headers))
+
+    parsed, errors, seen_id_cards = [], [], set()
+    for excel_row, values in enumerate(rows_iter, 2):
+        if not any(value not in (None, "") for value in values):
+            continue
+        rec = {}
+        for i, field in enumerate(fields):
+            if not field or i >= len(values):
+                continue
+            value = values[i]
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            rec[field] = str(value).strip() if value not in (None, "") else None
+        payload = _normalize_application_payload({
+            field: rec.get(field) for field, _, _ in BATCH_NEW_COLUMNS
+            if field not in ("contact_phone", "reason")
+        })
+        raw_contact = rec.get("contact_phone")
+        contact_phone = _normalize_mobile(raw_contact) or raw_contact
+        row_errors = _validate_application_payload(
+            "new", payload, contact_phone, rec.get("reason"))
+        id_card = _normalize_id_card(payload.get("id_card"))
+        if id_card and id_card in seen_id_cards:
+            row_errors.append("身份证号在本文件中重复")
+        if id_card:
+            seen_id_cards.add(id_card)
+        if row_errors:
+            errors.append(f"第{excel_row}行：" + "；".join(row_errors))
+        parsed.append((excel_row, payload, _normalize_mobile(raw_contact), rec.get("reason")))
+        if len(parsed) > 200:
+            errors.append(f"第{excel_row}行：单次最多导入200条申请")
+            break
+    if not parsed:
+        conn.close()
+        raise HTTPException(status_code=400, detail="模板中没有可导入的数据")
+    # 防止重复上传同一批申请：同单位、同身份证的未办结新增申请只能有一条。
+    existing = {}
+    for row in conn.execute(
+        """SELECT app_no,payload FROM applications
+           WHERE app_type='new' AND apply_unit=?
+             AND status IN ('draft','submitted','pending_oa')""", (unit,)).fetchall():
+        old = json.loads(row["payload"] or "{}")
+        identity = _normalize_id_card(old.get("id_card"))
+        if identity:
+            existing.setdefault(identity, row["app_no"])
+    for excel_row, payload, _, _ in parsed:
+        identity = _normalize_id_card(payload.get("id_card"))
+        if identity in existing:
+            errors.append(f"第{excel_row}行：该身份证已有未办结申请 {existing[identity]}")
+    if errors:
+        conn.close()
+        detail = "导入校验未通过：\n" + "\n".join(errors[:20])
+        if len(errors) > 20:
+            detail += f"\n另有 {len(errors) - 20} 行错误"
+        raise HTTPException(status_code=400, detail=detail)
+
+    app_nos = []
+    for _, payload, contact_phone, reason in parsed:
+        app_no = gen_app_no(conn)
+        cur = conn.execute(
+            """INSERT INTO applications
+               (app_no,app_type,status,source,apply_unit,applicant,applicant_display,
+                contact_phone,payload,reason,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (app_no, "new", "draft", "batch_import", unit, user["username"],
+             payload.get("user_name"), contact_phone,
+             json.dumps(payload, ensure_ascii=False), reason, now_str(), now_str()))
+        log_op(conn, user, "application", "import", "申请单", cur.lastrowid, app_no,
+               description=f'批量导入新增开卡申请（{payload.get("user_name") or ""}）')
+        app_nos.append(app_no)
+    conn.commit()
+    conn.close()
+    return {"ok": True, "imported": len(app_nos), "app_nos": app_nos, "apply_unit": unit}
 
 
 class BatchSubmitReq(BaseModel):
@@ -1064,6 +2058,7 @@ class BatchSubmitReq(BaseModel):
 @app.post("/api/applications/batch-submit")
 def batch_submit(req: BatchSubmitReq, user=Depends(current_user)):
     """分公司负责人勾选多张「待提交」开卡申请 → 合并成一条 OA 流程推送（多人一单）。"""
+    require_permission(user, "applications.manage")
     ids = [int(x) for x in (req.app_ids or [])]
     if not ids:
         raise HTTPException(status_code=400, detail="未选择任何申请单")
@@ -1074,6 +2069,7 @@ def batch_submit(req: BatchSubmitReq, user=Depends(current_user)):
     if len(rows) != len(ids):
         conn.close(); raise HTTPException(status_code=404, detail="部分申请单不存在")
     units = set()
+    validation_errors = []
     for r in rows:
         if r["status"] != "draft":
             conn.close(); raise HTTPException(status_code=400, detail=f'申请单 {r["app_no"]} 非「待提交」状态')
@@ -1082,6 +2078,18 @@ def batch_submit(req: BatchSubmitReq, user=Depends(current_user)):
         if user["role"] == "branch" and r["apply_unit"] != user["unit"]:
             conn.close(); raise HTTPException(status_code=403, detail="只能提交本单位的申请")
         units.add(r["apply_unit"] or "")
+        payload = json.loads(r["payload"] or "{}")
+        row_errors = _validate_application_payload(
+            "new", payload, r["contact_phone"], r["reason"], require_admin=True)
+        if row_errors:
+            validation_errors.append(
+                f'{r["app_no"]}（{payload.get("user_name") or r["applicant_display"] or "未命名"}）：'
+                + "、".join(row_errors))
+    if validation_errors:
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="以下申请资料未完整，不能提交 OA：\n" + "\n".join(validation_errors))
     if len(units) > 1:
         conn.close(); raise HTTPException(status_code=400, detail="所选申请单位不一致，请分单位提交")
     apply_unit = units.pop() if units else (user.get("unit") or "集团")
@@ -1130,10 +2138,174 @@ def batch_submit(req: BatchSubmitReq, user=Depends(current_user)):
     return {"ok": True, "batch_no": batch_no, "oa_no": info, "count": len(rows)}
 
 
+def _application_batch_items(conn, user, batch_no=None):
+    where = ["a.source='batch_manager'", "a.batch_no IS NOT NULL", "a.batch_no<>''"]
+    params = []
+    if user["role"] == "branch":
+        where.append("a.apply_unit=?")
+        params.append(user["unit"])
+    if batch_no:
+        where.append("a.batch_no=?")
+        params.append(batch_no)
+    rows = conn.execute(
+        f"""SELECT a.*,c.phone target_phone,c.user_name target_user_name,
+                   c.user_unit target_user_unit,c.status target_status,
+                   c.operator target_operator,c.package target_package,
+                   c.access_system target_access_system,
+                   c.business_scene target_business_scene,c.remark target_remark
+            FROM applications a
+            LEFT JOIN realname_cards c ON c.id=a.target_card_id
+            WHERE {' AND '.join(where)}
+            ORDER BY a.id""",
+        params,
+    ).fetchall()
+    grouped = {}
+    for row in rows:
+        batch = grouped.setdefault(row["batch_no"], {
+            "batch_no": row["batch_no"], "app_type": row["app_type"],
+            "apply_unit": row["apply_unit"], "reason": row["reason"],
+            "created_at": row["created_at"], "oa_no": row["oa_no"],
+            "statuses": set(), "members": [],
+        })
+        batch["statuses"].add(row["status"])
+        batch["oa_no"] = batch["oa_no"] or row["oa_no"]
+        payload = json.loads(row["payload"] or "{}")
+        changes = []
+        if row["app_type"] == "change":
+            for field, label in BATCH_CHANGE_FIELDS.items():
+                before = row[f"target_{field}"]
+                after = payload.get(field)
+                if str(before or "") != str(after or ""):
+                    changes.append({
+                        "field": field, "label": label,
+                        "before": before, "after": after,
+                    })
+        batch["members"].append({
+            "id": row["id"], "app_no": row["app_no"],
+            "target_card_id": row["target_card_id"],
+            "phone": row["target_phone"], "user_name": row["target_user_name"],
+            "user_unit": row["target_user_unit"], "status": row["target_status"],
+            "changes": changes,
+        })
+    result = []
+    for batch in grouped.values():
+        statuses = batch.pop("statuses")
+        batch["status"] = next(iter(statuses)) if len(statuses) == 1 else "mixed"
+        batch["count"] = len(batch["members"])
+        result.append(batch)
+    return sorted(result, key=lambda item: item["created_at"] or "", reverse=True)
+
+
+@app.get("/api/application-batches")
+def list_application_batches(user=Depends(current_user),
+                             status: Optional[str] = None):
+    require_permission(user, "applications.view")
+    conn = get_conn()
+    items = _application_batch_items(conn, user)
+    conn.close()
+    if status:
+        items = [item for item in items if item["status"] == status]
+    return {"items": items, "total": len(items)}
+
+
+@app.get("/api/application-batches/{batch_no}")
+def get_application_batch(batch_no: str, user=Depends(current_user)):
+    require_permission(user, "applications.view")
+    conn = get_conn()
+    items = _application_batch_items(conn, user, batch_no)
+    conn.close()
+    if not items:
+        raise HTTPException(status_code=404, detail="多人申请批次不存在")
+    return items[0]
+
+
+@app.post("/api/application-batches/{batch_no}/submit")
+def submit_application_batch(batch_no: str, user=Depends(current_user)):
+    require_permission(user, "applications.manage")
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT * FROM applications
+           WHERE batch_no=? AND source='batch_manager' ORDER BY id""",
+        (batch_no,),
+    ).fetchall()
+    if not rows:
+        conn.close()
+        raise HTTPException(status_code=404, detail="多人申请批次不存在")
+    if user["role"] == "branch" and any(
+            row["apply_unit"] != user["unit"] for row in rows):
+        conn.close()
+        raise HTTPException(status_code=403, detail="无权提交该批次")
+    if any(row["status"] not in ("draft", "submitted") for row in rows):
+        conn.close()
+        raise HTTPException(status_code=400, detail="该批次已提交或已办结")
+
+    invalid = []
+    for row in rows:
+        target = conn.execute(
+            "SELECT user_name,phone,status FROM realname_cards WHERE id=?",
+            (row["target_card_id"],),
+        ).fetchone()
+        if not target:
+            invalid.append(f'{row["app_no"]}（目标卡已不存在）')
+            continue
+        status = target["status"] or ""
+        if status in ("待开卡", "已注销"):
+            invalid.append(f'{target["user_name"] or ""} {target["phone"] or ""}（{status}）')
+        elif row["app_type"] == "suspend" and status == "已停机":
+            invalid.append(f'{target["user_name"] or ""} {target["phone"] or ""}（已停机）')
+    if invalid:
+        conn.close()
+        raise HTTPException(status_code=409, detail="提交前复核发现状态变化：" +
+                            "、".join(invalid[:10]))
+
+    ok, info = _push_application_batch_to_oa(conn, rows, user)
+    conn.commit()
+    conn.close()
+    if not ok:
+        raise HTTPException(status_code=502, detail=info)
+    return {"ok": True, "batch_no": batch_no, "oa_no": info, "count": len(rows)}
+
+
+@app.post("/api/application-batches/{batch_no}/revoke")
+def revoke_application_batch(batch_no: str, user=Depends(current_user)):
+    require_permission(user, "applications.manage")
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT * FROM applications
+           WHERE batch_no=? AND source='batch_manager'
+             AND status IN ('draft','submitted','pending_oa')
+           ORDER BY id""",
+        (batch_no,),
+    ).fetchall()
+    if not rows:
+        conn.close()
+        raise HTTPException(status_code=404, detail="批次不存在或已办结")
+    if user["role"] == "branch" and any(
+            row["apply_unit"] != user["unit"] for row in rows):
+        conn.close()
+        raise HTTPException(status_code=403, detail="无权撤销该批次")
+    oa_no = next((row["oa_no"] for row in rows if row["oa_no"]), None)
+    if oa_no:
+        oa_adapter.cancel_process(oa_no)
+    ids = [row["id"] for row in rows]
+    conn.execute(
+        f"""UPDATE applications SET status='revoked',oa_status='已撤销',updated_at=?
+            WHERE id IN ({','.join('?' * len(ids))})""",
+        [now_str()] + ids,
+    )
+    for row in rows:
+        log_op(conn, user, "application", "revoke", "申请单", row["id"], row["app_no"],
+               description=f"整批撤销（批次 {batch_no}）")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "batch_no": batch_no, "count": len(rows)}
+
+
 @app.get("/api/applications")
 def list_applications(user=Depends(current_user), status: Optional[str] = None,
                       app_type: Optional[str] = None, q: Optional[str] = None,
                       page: int = 1, size: int = 20):
+    require_permission(user, "applications.view")
     where, params = [], []
     if user["role"] == "branch":
         where.append("apply_unit = ?"); params.append(user["unit"])
@@ -1142,8 +2314,8 @@ def list_applications(user=Depends(current_user), status: Optional[str] = None,
     if app_type:
         where.append("app_type = ?"); params.append(app_type)
     if q:
-        where.append("(app_no LIKE ? OR applicant_display LIKE ?)")
-        params += [f"%{q}%", f"%{q}%"]
+        where.append("(app_no LIKE ? OR batch_no LIKE ? OR applicant_display LIKE ?)")
+        params += [f"%{q}%", f"%{q}%", f"%{q}%"]
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     size = max(1, min(size, 200)); offset = (max(1, page) - 1) * size
     conn = get_conn()
@@ -1152,12 +2324,18 @@ def list_applications(user=Depends(current_user), status: Optional[str] = None,
         f"SELECT * FROM applications{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
         params + [size, offset]).fetchall()
     conn.close()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["payload"] = json.loads(item.get("payload") or "{}")
+        items.append(item)
     return {"total": total, "page": page, "size": size,
-            "items": [dict(r) for r in rows]}
+            "items": items}
 
 
 @app.get("/api/applications/stats")
 def application_stats(user=Depends(current_user)):
+    require_permission(user, "applications.view")
     conn = get_conn()
     if user["role"] == "branch":
         u = (user["unit"],)
@@ -1183,6 +2361,7 @@ def application_stats(user=Depends(current_user)):
 
 @app.get("/api/applications/{app_id}")
 def get_application(app_id: int, user=Depends(current_user)):
+    require_permission(user, "applications.view")
     conn = get_conn()
     row = conn.execute("SELECT * FROM applications WHERE id=?", (app_id,)).fetchone()
     if not row:
@@ -1294,6 +2473,7 @@ class RegisterOAReq(BaseModel):
 @app.post("/api/applications/{app_id}/register-oa")
 def register_oa(app_id: int, req: RegisterOAReq, user=Depends(current_user)):
     """兜底：集团管理员人工登记 OA 审批结果（如 OA 回调不可用时）。"""
+    require_permission(user, "applications.manage")
     if user["role"] != "group":
         raise HTTPException(status_code=403, detail="仅集团管理员可登记OA结果")
     if req.result not in ("approved", "rejected"):
@@ -1319,20 +2499,36 @@ def register_oa(app_id: int, req: RegisterOAReq, user=Depends(current_user)):
 
 @app.post("/api/applications/{app_id}/revoke")
 def revoke_application(app_id: int, user=Depends(current_user)):
+    require_permission(user, "applications.manage")
     conn = get_conn()
     app = _load_app(conn, app_id)
     if user["role"] == "branch" and app["apply_unit"] != user["unit"]:
         conn.close(); raise HTTPException(status_code=403, detail="无权撤销")
-    if app["status"] not in ("submitted", "pending_oa"):
+    if app["status"] not in ("draft", "submitted", "pending_oa"):
         conn.close(); raise HTTPException(status_code=400, detail="仅未办结的申请可撤销")
+    rows = [app]
+    if app["batch_no"]:
+        rows = conn.execute(
+            """SELECT * FROM applications
+               WHERE batch_no=? AND status IN ('submitted','pending_oa')
+               ORDER BY id""",
+            (app["batch_no"],),
+        ).fetchall()
     if app["status"] == "pending_oa" and app["oa_no"]:
         oa_adapter.cancel_process(app["oa_no"])  # 尽力撤 OA 流程，失败不阻断
-    conn.execute("""UPDATE applications SET status='revoked',oa_status='已撤销',updated_at=?
-                    WHERE id=?""", (now_str(), app_id))
-    log_op(conn, user, "application", "revoke", "申请单", app_id, app["app_no"],
-           description="撤销申请")
+    ids = [row["id"] for row in rows]
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(
+        f"""UPDATE applications SET status='revoked',oa_status='已撤销',updated_at=?
+            WHERE id IN ({placeholders})""",
+        [now_str()] + ids,
+    )
+    for row in rows:
+        log_op(conn, user, "application", "revoke", "申请单", row["id"], row["app_no"],
+               description=(f'整批撤销（批次 {app["batch_no"]}）'
+                            if app["batch_no"] else "撤销申请"))
     conn.commit(); conn.close()
-    return {"ok": True}
+    return {"ok": True, "count": len(rows), "batch_no": app["batch_no"]}
 
 
 # ================================================================ 操作日志
@@ -1342,9 +2538,9 @@ def list_logs(user=Depends(current_user), module: Optional[str] = None,
               action: Optional[str] = None, q: Optional[str] = None,
               date_from: Optional[str] = None, date_to: Optional[str] = None,
               page: int = 1, size: int = 20):
-    if user["role"] != "group":
-        raise HTTPException(status_code=403, detail="仅集团可查看操作日志")
-    where, params = [], []
+    require_permission(user, "logs.view")
+    # 合同与月度申报日志已迁移到独立平台，本系统不再展示。
+    where, params = ["module NOT IN ('contract','apply')"], []
     if module:
         where.append("module = ?"); params.append(module)
     if action:
@@ -1499,6 +2695,7 @@ def _rn_filter(user, q, status, operator, manage_unit):
 def export_realname(user=Depends(current_user), q: Optional[str] = None,
                     status: Optional[str] = None, operator: Optional[str] = None,
                     manage_unit: Optional[str] = None):
+    require_permission(user, "realname.view")
     wsql, params = _rn_filter(user, q, status, operator, manage_unit)
     conn = get_conn()
     rows = conn.execute(f"SELECT * FROM realname_cards{wsql} ORDER BY id LIMIT 100000", params).fetchall()
@@ -1510,6 +2707,7 @@ def export_realname(user=Depends(current_user), q: Optional[str] = None,
 def export_iot(user=Depends(current_user), q: Optional[str] = None,
                sim_status: Optional[str] = None, operator: Optional[str] = None,
                usage_desc: Optional[str] = None):
+    require_permission(user, "iot.view")
     where, params = [], []
     if sim_status:
         where.append("sim_status = ?"); params.append(sim_status)
@@ -1529,11 +2727,14 @@ def export_iot(user=Depends(current_user), q: Optional[str] = None,
 
 @app.get("/api/realname/template")
 def realname_template(user=Depends(current_user)):
-    return _xlsx_response([cn for _, cn in RN_EXPORT], [], "realname_template.xlsx")
+    require_any_permission(user, "realname.apply", "applications.manage")
+    return new_application_template(user)
 
 
 @app.post("/api/realname/import")
 async def import_realname(user=Depends(current_user), file: UploadFile = File(...)):
+    require_permission(user, "applications.manage")
+    raise HTTPException(status_code=409, detail="实名卡台账直导已停用，请使用申请审批页的“批量新增申请”")
     import openpyxl
     content = await file.read()
     try:
@@ -1601,8 +2802,7 @@ async def pdf_import_api(user=Depends(current_user), file: UploadFile = File(...
     """识别 OA 申请单 PDF 并导入台账。
     实名卡·新增 → 建卡（号码空、状态「待开卡」）；实名卡·销号 → 号码状态改「待销号」；
     物联网卡·新装 → 按卡数量建占位卡（ICCID 空、状态「待开卡」）。"""
-    if user["role"] != "group":
-        raise HTTPException(status_code=403, detail="仅集团管理员可导入申请单PDF")
+    require_permission(user, "applications.manage")
     content = await file.read()
     try:
         res = pdf_import.parse_pdf(content)
@@ -1614,6 +2814,9 @@ async def pdf_import_api(user=Depends(current_user), file: UploadFile = File(...
     units = [r[0] for r in conn.execute(
         "SELECT DISTINCT manage_unit FROM realname_cards WHERE manage_unit IS NOT NULL AND manage_unit<>''").fetchall()]
     unit = pdf_import.map_unit(f.get("申请单位"), units)
+    if user["role"] == "branch" and unit != user["unit"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="只能导入本单位的 OA 申请单")
     base = {"doc_type": res["doc_type"], "category": res["category"],
             "apply_unit_pdf": f.get("申请单位"), "apply_unit": unit,
             "applicant": f.get("申请人"), "applicant_phone": f.get("联系电话"),
@@ -1736,6 +2939,7 @@ async def pdf_import_api(user=Depends(current_user), file: UploadFile = File(...
 
 @app.get("/api/bills/periods")
 def bill_periods(user=Depends(current_user)):
+    require_permission(user, "bills.view")
     conn = get_conn()
     rows = conn.execute(
         "SELECT DISTINCT period FROM bills WHERE period IS NOT NULL ORDER BY period DESC").fetchall()
@@ -1752,6 +2956,7 @@ def bill_periods(user=Depends(current_user)):
 def list_bills(user=Depends(current_user), period: Optional[str] = None,
                q: Optional[str] = None, severe: int = 0,
                page: int = 1, size: int = 20):
+    require_permission(user, "bills.view")
     where, params = [], []
     if period:
         where.append("b.period=?"); params.append(period)
@@ -1783,6 +2988,7 @@ def list_bills(user=Depends(current_user), period: Optional[str] = None,
 @app.get("/api/bills/accounts")
 def list_account_bills(user=Depends(current_user), period: Optional[str] = None,
                        page: int = 1, size: int = 50):
+    require_permission(user, "bills.view")
     where, params = [], []
     if period:
         where.append("period=?"); params.append(period)
@@ -1809,8 +3015,7 @@ def list_account_bills(user=Depends(current_user), period: Optional[str] = None,
 async def import_bills(user=Depends(current_user), file: UploadFile = File(...),
                        dry_run: int = 1, operator: Optional[str] = None):
     """多模板账单导入。dry_run=1 仅解析预览；dry_run=0 正式入库（按 号码/账户+账期 覆盖）。"""
-    if user["role"] != "group":
-        raise HTTPException(status_code=403, detail="仅集团管理员可导入账单")
+    require_permission(user, "bills.manage")
     content = await file.read()
     try:
         res = bill_import.parse(file.filename or "", content)
@@ -1873,6 +3078,7 @@ async def import_bills(user=Depends(current_user), file: UploadFile = File(...),
 
 @app.get("/api/bills/stats")
 def bill_stats(user=Depends(current_user), period: Optional[str] = None):
+    require_permission(user, "bills.view")
     conn = get_conn()
     if not period:
         period = conn.execute("SELECT MAX(period) p FROM bills").fetchone()["p"]
@@ -1909,867 +3115,29 @@ def bill_stats(user=Depends(current_user), period: Optional[str] = None):
     return {"period": period, "summary": dict(agg), "by_type": by_type, "by_unit": by_unit}
 
 
-# ================================================================ 合同费用台账（专线&通讯卡）
-
-import contract_import
-import payment_doc_import
-import assets_import
-import project_calc
-import apply_export
-import phone_import
-
-
-def ensure_contract_tables():
-    """合同台账与报销/付款批次表（独立于卡台账，重新导入卡数据不受影响）。"""
-    conn = get_conn()
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS contracts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_no TEXT,            -- 项目编号 24ZX002
-            contract_key TEXT,          -- 所属合同（如 24ZX004-南港专线）
-            operator TEXT,              -- 运营商
-            contract_name TEXT,
-            project_name TEXT,
-            contract_no TEXT,           -- OA合同编号
-            amount REAL,                -- 合同金额
-            start_period TEXT, end_period TEXT,          -- 起止 YYYYMM
-            reimburse_period TEXT, prepay_period TEXT,   -- 报销/预付账期
-            paid_amount REAL DEFAULT 0,     -- 已付款金额
-            written_off REAL DEFAULT 0,     -- 已核销金额
-            unwritten REAL DEFAULT 0,       -- 已付款-未核销（派生值：恒等于 已付款-已核销）
-            remark TEXT,
-            updated_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_ct_key ON contracts(contract_key);
-
-        CREATE TABLE IF NOT EXISTS contract_txns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            contract_id INTEGER,
-            txn_type TEXT,              -- 核销 / 支付 / 预付（报销已并入核销）
-            period_text TEXT,           -- 费用期间（如 2026年5月-2026年8月）
-            amount REAL,                -- 本次金额
-            invoices TEXT,              -- 发票金额列表 JSON
-            invoice_total REAL, bill_amount REAL, invoice_no TEXT,
-            attach_count INTEGER,
-            progress REAL, cum_progress REAL,   -- 本次/累计进度（占合同金额比例）
-            calc_text TEXT,             -- 本次拨款额计算
-            condition_text TEXT,        -- 付款条件实际完成情况
-            remark_text TEXT,           -- 备注（合同名称（项目编号））
-            summary_text TEXT,          -- 摘要
-            note TEXT,                  -- 内部备注
-            applied INTEGER DEFAULT 0,  -- 1=已计入合同累计数
-            source TEXT DEFAULT 'manual',
-            created_by TEXT, created_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_ctt_cid ON contract_txns(contract_id);
-
-        -- 续建项目：资产统计（月费用 O 的来源）
-        CREATE TABLE IF NOT EXISTS assets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            operator TEXT, project_no TEXT, contract_key TEXT, category TEXT,
-            spec TEXT, qty REAL, base_price REAL, actual_price REAL,
-            line_fee REAL,              -- 数量×(实际单价?:基础单价)
-            apply_unit TEXT, usage TEXT, device TEXT, system TEXT, remark TEXT,
-            imported_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_asset_key ON assets(contract_key);
-
-        -- 续建项目：项目级预算（年度预算/已付款人工填）
-        CREATE TABLE IF NOT EXISTS projects (
-            project_no TEXT PRIMARY KEY,
-            project_name TEXT,
-            annual_budget REAL,         -- 2026申报年度预算 AB
-            year_paid REAL DEFAULT 0,   -- 2026年度已付款 AC
-            remark TEXT,
-            updated_at TEXT
-        );
-
-        -- 续建项目：月度申报（一张申报期表 = 若干项目的申请金额）
-        CREATE TABLE IF NOT EXISTS apply_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            report_period TEXT,         -- 申报期/哪张表 YYYYMM
-            project_no TEXT,
-            apply_month TEXT,           -- 申报月列 YYYYMM（默认=report_period）
-            amount REAL,                -- 申请金额（元）
-            note TEXT,
-            created_by TEXT, created_at TEXT
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_apply_uni
-            ON apply_records(report_period, project_no);
-        """
-    )
-    # 历史数据迁移：付款类型「报销」与「核销」统一命名为「核销」
-    conn.execute("UPDATE contract_txns SET txn_type='核销' WHERE txn_type='报销'")
-    # 「已付款-未核销」改为派生值（不再取 Excel 表内数字），存量数据一次性重算
-    conn.execute("""UPDATE contracts SET unwritten=
-                    ROUND(COALESCE(paid_amount,0)-COALESCE(written_off,0),2)""")
-    # 续建项目新增列（幂等）
-    _add_column(conn, "contracts", "payment_adjust", "REAL DEFAULT 0")
-    _add_column(conn, "contract_txns", "prev_prepay_period", "TEXT")
-    _add_column(conn, "contract_txns", "prev_reimburse_period", "TEXT")
-    conn.commit()
-    conn.close()
-
-
-def _add_column(conn, table, col, decl):
-    """给表补列（若不存在），用于版本升级时的幂等迁移。"""
-    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-    if col not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-
-
-CT_FIELDS = contract_import.CONTRACT_FIELDS
-
-# 批次类型 -> (计入已付款, 计入已核销)
-CT_EFFECT = {"核销": (0, 1), "支付": (1, 1), "预付": (1, 0)}
-# 批次类型 -> (付款条件用词, 摘要用词)：核销批次在付款条件文本里仍用「报销」措辞，
-# 与《合同明细》页及付款说明文档格式一致
-CT_VERB = {"核销": ("报销", "核销"), "支付": ("支付", "支付"), "预付": ("预付", "预付")}
-
-
-def ct_norm_type(t):
-    """旧类型「报销」统一为「核销」。"""
-    t = (t or "").strip()
-    return "核销" if t == "报销" else t
-
-
-def _ct_fmt_amt(v):
-    s = f"{float(v):.2f}".rstrip("0").rstrip(".")
-    return s
-
-
-def _ct_gen_texts(contract, ttype, period_text, amount, invoice_count):
-    """按《合同明细》页的固定格式生成申请文本。"""
-    v1, v2 = CT_VERB.get(ttype, (ttype, ttype))
-    amt = _ct_fmt_amt(amount)
-    total = contract["amount"] or 0
-    progress = (amount / total) if total else None
-    texts = {
-        "condition_text": f"现需要按照合同要求{v1}{period_text}费用，费用为{amt}元。",
-        "summary_text": f"{v2}{contract['project_name'] or ''}项目{period_text}费用。",
-        "remark_text": f"{contract['contract_name'] or ''}（{contract['project_no'] or ''}）",
-        "calc_text": f"{_ct_fmt_amt(total)}*{progress * 100:.1f}%" if progress is not None else None,
-        "attach_count": (invoice_count + 3) if invoice_count else None,
-        "progress": progress,
-    }
-    return texts
-
-
-def _ct_load(conn, cid):
-    row = conn.execute("SELECT * FROM contracts WHERE id=?", (cid,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="合同不存在")
-    return row
-
-
-# 批次类型 -> 需要推进的账期列（预付→预付账期，核销→报销账期，支付→两者）
-CT_PERIOD_COLS = {
-    "预付": [("prepay_period", "prev_prepay_period")],
-    "核销": [("reimburse_period", "prev_reimburse_period")],
-    "支付": [("prepay_period", "prev_prepay_period"),
-             ("reimburse_period", "prev_reimburse_period")],
-}
-
-
-def _ct_period_advance(conn, contract, txn_row, sign):
-    """随批次入账(+1)前移账期 / 冲销(-1)回退账期。
-
-    +1：解析费用期间末月 to_period，若比现账期更晚，则把旧值存到批次的 prev_*，
-        再把合同账期推进到 to_period。
-    -1：若批次记过 prev_*，把合同账期恢复为该前值并清空 prev_*。
-    返回 True=已处理，False=费用期间解析不出（+1 时账期未动，供调用方提示）。
-    """
-    targets = CT_PERIOD_COLS.get(txn_row["txn_type"])
-    if not targets:
-        return True
-    keys = txn_row.keys()
-    if sign > 0:
-        to_p = project_calc.parse_end_period(txn_row["period_text"])
-        if to_p is None:
-            return False
-        for cur_col, prev_col in targets:
-            cur = project_calc._norm_period(contract[cur_col])
-            if cur is None or to_p > cur:
-                conn.execute(f"UPDATE contract_txns SET {prev_col}=? WHERE id=?",
-                             (contract[cur_col], txn_row["id"]))
-                conn.execute(f"UPDATE contracts SET {cur_col}=? WHERE id=?",
-                             (str(to_p), contract["id"]))
-    else:
-        for cur_col, prev_col in targets:
-            prev = txn_row[prev_col] if prev_col in keys else None
-            if prev is not None:
-                conn.execute(f"UPDATE contracts SET {cur_col}=? WHERE id=?",
-                             (prev, contract["id"]))
-                conn.execute(f"UPDATE contract_txns SET {prev_col}=NULL WHERE id=?",
-                             (txn_row["id"],))
-    return True
-
-
-def _ct_apply(conn, contract, txn_row, sign):
-    """把批次金额计入(+1)/冲销(-1)合同累计数，并同步前移/回退账期。
-    未核销 = 已付款-已核销（派生）。"""
-    ep, ew = CT_EFFECT.get(txn_row["txn_type"], (0, 0))
-    amt = txn_row["amount"] or 0
-    conn.execute(
-        """UPDATE contracts SET paid_amount=ROUND(COALESCE(paid_amount,0)+?,2),
-           written_off=ROUND(COALESCE(written_off,0)+?,2),
-           unwritten=ROUND(COALESCE(paid_amount,0)+?-COALESCE(written_off,0)-?,2),
-           updated_at=? WHERE id=?""",
-        (sign * ep * amt, sign * ew * amt, sign * ep * amt, sign * ew * amt,
-         now_str(), contract["id"]))
-    _ct_period_advance(conn, contract, txn_row, sign)
-
-
-def _ct_register_txn(conn, user, c, txn_type, period_text, amount, invoices=None,
-                     bill_amount=None, invoice_no=None, note=None,
-                     apply_now=True, source="manual", dedupe=False):
-    """登记一笔付款批次：生成申请文本、写入记录，apply_now 时同步计入合同累计数。
-    dedupe=True 时先撤掉同来源同类型同期间的旧批次（重复导入同一文档幂等）。返回批次 id。"""
-    invoices = invoices or []
-    amount = round(float(amount), 2)
-    if dedupe:
-        for old in conn.execute(
-                """SELECT * FROM contract_txns WHERE contract_id=? AND source=?
-                   AND txn_type=? AND COALESCE(period_text,'')=?""",
-                (c["id"], source, txn_type, period_text or "")).fetchall():
-            if old["applied"]:
-                _ct_apply(conn, c, old, -1)
-                c = _ct_load(conn, c["id"])
-            conn.execute("DELETE FROM contract_txns WHERE id=?", (old["id"],))
-    invoice_total = round(sum(invoices), 2) if invoices else None
-    texts = _ct_gen_texts(c, txn_type, period_text, amount, len(invoices))
-    base_cum = (c["written_off"] if CT_EFFECT[txn_type][1] else c["paid_amount"]) or 0
-    cum = ((base_cum + amount) / c["amount"]) if c["amount"] else None
-    cur = conn.execute(
-        """INSERT INTO contract_txns
-           (contract_id,txn_type,period_text,amount,invoices,invoice_total,bill_amount,
-            invoice_no,attach_count,progress,cum_progress,calc_text,condition_text,
-            remark_text,summary_text,note,applied,source,created_by,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (c["id"], txn_type, period_text, amount, json.dumps(invoices),
-         invoice_total, bill_amount, invoice_no, texts["attach_count"],
-         texts["progress"], cum, texts["calc_text"], texts["condition_text"],
-         texts["remark_text"], texts["summary_text"], note,
-         1 if apply_now else 0, source, user["username"], now_str()))
-    tid = cur.lastrowid
-    if apply_now:
-        txn = conn.execute("SELECT * FROM contract_txns WHERE id=?", (tid,)).fetchone()
-        _ct_apply(conn, c, txn, +1)
-    log_op(conn, user, "contract", "txn", "付款登记", tid,
-           f'{c["contract_key"]} {txn_type} {period_text}',
-           description=f'登记{txn_type} {_ct_fmt_amt(amount)}元'
-                       f'{"（已计入累计数）" if apply_now else "（未入账）"}'
-                       f'{"，来源：付款说明文档" if source == "docx" else ""}',
-           new={"amount": amount, "invoices": invoices, **texts})
-    return tid
-
-
-class ContractReq(BaseModel):
-    project_no: Optional[str] = None
-    contract_key: Optional[str] = None
-    operator: Optional[str] = None
-    contract_name: Optional[str] = None
-    project_name: Optional[str] = None
-    contract_no: Optional[str] = None
-    amount: Optional[float] = None
-    start_period: Optional[str] = None
-    end_period: Optional[str] = None
-    reimburse_period: Optional[str] = None
-    prepay_period: Optional[str] = None
-    paid_amount: Optional[float] = 0
-    written_off: Optional[float] = 0
-    unwritten: Optional[float] = 0
-    remark: Optional[str] = None
-
-
-class ContractTxnReq(BaseModel):
-    txn_type: str                    # 核销 / 支付 / 预付（报销自动并入核销）
-    period_text: str                 # 费用期间文本
-    amount: Optional[float] = None   # 不填则取发票合计
-    invoices: Optional[list] = None  # 发票金额列表
-    bill_amount: Optional[float] = None
-    invoice_no: Optional[str] = None
-    note: Optional[str] = None
-    apply_now: bool = True           # 保存即计入合同累计数
-
-
-@app.get("/api/contracts")
-def list_contracts(user=Depends(current_user), q: Optional[str] = None,
-                   operator: Optional[str] = None):
-    require_group(user)
-    where, params = [], []
-    if operator:
-        where.append("operator=?"); params.append(operator)
-    if q:
-        where.append("(project_no LIKE ? OR contract_key LIKE ? OR contract_name LIKE ? "
-                     "OR project_name LIKE ? OR contract_no LIKE ?)")
-        like = f"%{q}%"; params += [like] * 5
-    wsql = (" WHERE " + " AND ".join(where)) if where else ""
-    conn = get_conn()
-    rows = [dict(r) for r in conn.execute(
-        f"""SELECT c.*, (SELECT COUNT(*) FROM contract_txns t WHERE t.contract_id=c.id) txn_count,
-              (SELECT COUNT(*) FROM contract_txns t WHERE t.contract_id=c.id AND t.applied=0) pending_txns
-            FROM contracts c{wsql} ORDER BY c.contract_key, c.id""", params).fetchall()]
-    s = conn.execute(
-        """SELECT COUNT(*) cnt, COALESCE(SUM(amount),0) amount_sum,
-                  COALESCE(SUM(paid_amount),0) paid_sum,
-                  COALESCE(SUM(amount-COALESCE(paid_amount,0)),0) remain_sum,
-                  COALESCE(SUM(unwritten),0) unwritten_sum
-           FROM contracts""").fetchone()
-    by_op = [dict(r) for r in conn.execute(
-        """SELECT COALESCE(operator,'未填') k, CAST(COALESCE(SUM(amount),0) AS INTEGER) v
-           FROM contracts GROUP BY operator ORDER BY v DESC""").fetchall()]
-    operators = [r[0] for r in conn.execute(
-        "SELECT DISTINCT operator FROM contracts WHERE operator IS NOT NULL AND operator<>'' ORDER BY operator")]
-    conn.close()
-    return {"items": rows, "summary": dict(s), "by_operator": by_op, "operators": operators}
-
-
-@app.get("/api/contracts/export")
-def export_contracts(user=Depends(current_user)):
-    require_group(user)
-    from openpyxl import Workbook
-    from openpyxl.styles import Font
-    conn = get_conn()
-    cs = conn.execute("SELECT * FROM contracts ORDER BY contract_key, id").fetchall()
-    ts = conn.execute(
-        """SELECT t.*, c.contract_key, c.project_name FROM contract_txns t
-           JOIN contracts c ON c.id=t.contract_id ORDER BY c.contract_key, t.id""").fetchall()
-    wb = Workbook()
-    w1 = wb.active; w1.title = "合同台账"
-    head1 = ["项目编号", "所属合同", "运营商", "合同名称", "项目名称", "合同编号",
-             "合同金额", "起始日期", "截止日期", "报销账期", "预付账期",
-             "已付款金额", "合同剩余金额", "已核销金额", "已付款-未核销金额", "备注"]
-    w1.append(head1)
-    for c in cs:
-        w1.append([c["project_no"], c["contract_key"], c["operator"], c["contract_name"],
-                   c["project_name"], c["contract_no"], c["amount"], c["start_period"],
-                   c["end_period"], c["reimburse_period"], c["prepay_period"],
-                   c["paid_amount"], (c["amount"] or 0) - (c["paid_amount"] or 0),
-                   c["written_off"], c["unwritten"], c["remark"]])
-    w2 = wb.create_sheet("付款登记记录")
-    head2 = ["所属合同", "项目名称", "类型", "费用期间", "本次金额", "发票金额",
-             "账单金额", "发票号", "附件数量", "本次进度", "累计进度",
-             "本次拨款额计算", "付款条件实际完成情况", "备注", "摘要", "已入账", "登记时间"]
-    w2.append(head2)
-    for t in ts:
-        w2.append([t["contract_key"], t["project_name"], t["txn_type"], t["period_text"],
-                   t["amount"], t["invoice_total"], t["bill_amount"], t["invoice_no"],
-                   t["attach_count"],
-                   f'{t["progress"] * 100:.1f}%' if t["progress"] is not None else None,
-                   f'{t["cum_progress"] * 100:.1f}%' if t["cum_progress"] is not None else None,
-                   t["calc_text"], t["condition_text"], t["remark_text"],
-                   t["summary_text"], "是" if t["applied"] else "否", t["created_at"]])
-    for ws_, head in ((w1, head1), (w2, head2)):
-        for c_ in ws_[1]:
-            c_.font = Font(name="宋体", bold=True)
-        ws_.freeze_panes = "A2"
-    conn.close()
-    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
-    name = f"合同费用台账_{datetime.now().strftime('%Y%m%d')}.xlsx"
-    from urllib.parse import quote
-    return StreamingResponse(
-        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition":
-                 f"attachment; filename=contracts_{datetime.now():%Y%m%d}.xlsx; "
-                 f"filename*=UTF-8''{quote(name)}"})
-
-
-@app.get("/api/contracts/{cid}")
-def get_contract(cid: int, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    c = dict(_ct_load(conn, cid))
-    txns = [dict(r) for r in conn.execute(
-        "SELECT * FROM contract_txns WHERE contract_id=? ORDER BY id DESC", (cid,)).fetchall()]
-    conn.close()
-    for t in txns:
-        try:
-            t["invoices"] = json.loads(t["invoices"] or "[]")
-        except ValueError:
-            t["invoices"] = []
-    return {"contract": c, "txns": txns}
-
-
-@app.post("/api/contracts")
-def create_contract(req: ContractReq, user=Depends(current_user)):
-    require_group(user)
-    data = req.dict()
-    if not data.get("contract_key"):
-        raise HTTPException(status_code=400, detail="「所属合同」为必填（如 24ZX002）")
-    data["unwritten"] = round((data.get("paid_amount") or 0) - (data.get("written_off") or 0), 2)
-    conn = get_conn()
-    cols = ",".join(CT_FIELDS)
-    ph = ",".join("?" * (len(CT_FIELDS) + 1))
-    cur = conn.execute(f"INSERT INTO contracts ({cols},updated_at) VALUES ({ph})",
-                       [data.get(f) for f in CT_FIELDS] + [now_str()])
-    cid = cur.lastrowid
-    log_op(conn, user, "contract", "create", "合同", cid, data["contract_key"],
-           description="新增合同", new=data)
-    conn.commit(); conn.close()
-    return {"id": cid, "ok": True}
-
-
-@app.put("/api/contracts/{cid}")
-def update_contract(cid: int, req: ContractReq, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    row = _ct_load(conn, cid)
-    data = req.dict()
-    data["unwritten"] = round((data.get("paid_amount") or 0) - (data.get("written_off") or 0), 2)
-    old = {f: row[f] for f in CT_FIELDS}
-    sets = ",".join(f"{f}=?" for f in CT_FIELDS) + ",updated_at=?"
-    conn.execute(f"UPDATE contracts SET {sets} WHERE id=?",
-                 [data.get(f) for f in CT_FIELDS] + [now_str(), cid])
-    changed = {f: {"old": old[f], "new": data.get(f)} for f in CT_FIELDS if old[f] != data.get(f)}
-    log_op(conn, user, "contract", "update", "合同", cid, data.get("contract_key") or "",
-           description="编辑合同", old=old, new={"changed": changed})
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-@app.delete("/api/contracts/{cid}")
-def delete_contract(cid: int, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    row = _ct_load(conn, cid)
-    conn.execute("DELETE FROM contract_txns WHERE contract_id=?", (cid,))
-    conn.execute("DELETE FROM contracts WHERE id=?", (cid,))
-    log_op(conn, user, "contract", "delete", "合同", cid, row["contract_key"] or "",
-           description="删除合同（含其下报销登记记录）", old={f: row[f] for f in CT_FIELDS})
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-@app.post("/api/contracts/{cid}/txns")
-def create_contract_txn(cid: int, req: ContractTxnReq, user=Depends(current_user)):
-    require_group(user)
-    ttype = ct_norm_type(req.txn_type)
-    if ttype not in CT_EFFECT:
-        raise HTTPException(status_code=400, detail="类型应为 核销/支付/预付")
-    if not req.period_text:
-        raise HTTPException(status_code=400, detail="请填写费用期间（如 2026年5月-2026年8月）")
-    invoices = [round(float(x), 2) for x in (req.invoices or []) if x not in (None, "")]
-    amount = req.amount if req.amount else (round(sum(invoices), 2) if invoices else None)
-    if not amount:
-        raise HTTPException(status_code=400, detail="请填写本次金额或至少一张发票金额")
-    conn = get_conn()
-    c = _ct_load(conn, cid)
-    tid = _ct_register_txn(conn, user, c, ttype, req.period_text, amount,
-                           invoices=invoices, bill_amount=req.bill_amount,
-                           invoice_no=req.invoice_no, note=req.note,
-                           apply_now=req.apply_now)
-    conn.commit()
-    txn = dict(conn.execute("SELECT * FROM contract_txns WHERE id=?", (tid,)).fetchone())
-    conn.close()
-    txn["invoices"] = invoices
-    return {"ok": True, "txn": txn}
-
-
-@app.post("/api/contracts/txns/{tid}/toggle-apply")
-def toggle_txn_apply(tid: int, user=Depends(current_user)):
-    """入账 / 冲销：把批次金额计入或退出合同累计数。"""
-    require_group(user)
-    conn = get_conn()
-    t = conn.execute("SELECT * FROM contract_txns WHERE id=?", (tid,)).fetchone()
-    if not t:
-        conn.close(); raise HTTPException(status_code=404, detail="记录不存在")
-    c = _ct_load(conn, t["contract_id"])
-    sign = -1 if t["applied"] else +1
-    _ct_apply(conn, c, t, sign)
-    conn.execute("UPDATE contract_txns SET applied=? WHERE id=?",
-                 (0 if t["applied"] else 1, tid))
-    log_op(conn, user, "contract", "txn", "付款登记", tid,
-           f'{c["contract_key"]} {t["txn_type"]} {t["period_text"] or ""}',
-           description=("冲销出累计数" if t["applied"] else "入账计入累计数")
-                       + f'：{_ct_fmt_amt(t["amount"] or 0)}元')
-    conn.commit(); conn.close()
-    return {"ok": True, "applied": 0 if t["applied"] else 1}
-
-
-@app.delete("/api/contracts/txns/{tid}")
-def delete_contract_txn(tid: int, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    t = conn.execute("SELECT * FROM contract_txns WHERE id=?", (tid,)).fetchone()
-    if not t:
-        conn.close(); raise HTTPException(status_code=404, detail="记录不存在")
-    c = _ct_load(conn, t["contract_id"])
-    if t["applied"]:
-        _ct_apply(conn, c, t, -1)
-    conn.execute("DELETE FROM contract_txns WHERE id=?", (tid,))
-    log_op(conn, user, "contract", "delete", "付款登记", tid,
-           f'{c["contract_key"]} {t["txn_type"]} {t["period_text"] or ""}',
-           description=f'删除登记记录 {_ct_fmt_amt(t["amount"] or 0)}元'
-                       f'{"（已同步冲销累计数）" if t["applied"] else ""}',
-           old=dict(t))
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-@app.post("/api/contracts/import")
-async def import_contracts(user=Depends(current_user), file: UploadFile = File(...),
-                           dry_run: int = 1):
-    """上传《合同明细》页所在的 xlsx：dry_run=1 预览，0 正式导入（按所属合同+合同编号 upsert）。"""
-    require_group(user)
-    content = await file.read()
-    try:
-        parsed = contract_import.parse(content)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    if not parsed["contracts"]:
-        raise HTTPException(status_code=400, detail="未解析到任何合同行")
-    preview = [{"contract_key": c["contract_key"], "operator": c["operator"],
-                "project_name": c["project_name"], "amount": c["amount"],
-                "txn": (f'{c["txn"]["txn_type"]} {c["txn"]["period_text"] or ""} '
-                        f'{_ct_fmt_amt(c["txn"]["amount"])}元') if c["txn"] else None}
-               for c in parsed["contracts"]]
-    if dry_run:
-        return {"dry_run": True, "count": len(preview), "skipped": parsed["skipped"],
-                "items": preview}
-    conn = get_conn()
-    ins, upd, txns = contract_import.import_into(conn, parsed, now_str())
-    log_op(conn, user, "contract", "import", "合同台账", None, file.filename,
-           description=f"导入合同明细：新增 {ins}、更新 {upd}、批次 {txns}")
-    conn.commit(); conn.close()
-    return {"dry_run": False, "inserted": ins, "updated": upd, "txns": txns}
-
-
-@app.post("/api/contracts/import-payment-doc")
-async def import_payment_doc(user=Depends(current_user), file: UploadFile = File(...),
-                             dry_run: int = 1, contract_id: Optional[int] = None,
-                             apply_now: int = 1):
-    """上传报账材料中的《付款说明》docx：识别 项目编号/付款类型/费用期间/金额。
-    dry_run=1 返回识别结果、候选合同与生成文本预览；0 登记为付款批次
-    （apply_now=1 同步计入合同累计数，即更新合同进度）。重复导入同一期间会覆盖。"""
-    require_group(user)
-    content = await file.read()
-    try:
-        parsed = payment_doc_import.parse(content)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    conn = get_conn()
-    cands = []
-    if parsed["project_no"]:
-        cands = conn.execute("SELECT * FROM contracts WHERE project_no=? ORDER BY id",
-                             (parsed["project_no"],)).fetchall()
-    if not cands and parsed["project_name"]:
-        cands = conn.execute("SELECT * FROM contracts WHERE project_name LIKE ? ORDER BY id",
-                             (f"%{parsed['project_name']}%",)).fetchall()
-    # 同一项目编号可能对应多个合同（如 24ZX004 移动/联通），按正文出现的运营商/项目名称优先
-    text = parsed["raw_text"] or ""
-    cands = sorted(cands, key=lambda c: -(
-        (2 if c["operator"] and c["operator"] in text else 0)
-        + (1 if c["project_name"] and c["project_name"] in text else 0)))
-    chosen = None
-    if contract_id:
-        chosen = next((c for c in cands if c["id"] == contract_id), None) \
-            or conn.execute("SELECT * FROM contracts WHERE id=?", (contract_id,)).fetchone()
-    elif cands:
-        chosen = cands[0]
-
-    warnings = []
-    if not parsed["project_no"]:
-        warnings.append("未识别到项目编号")
-    if not parsed["txn_type"]:
-        warnings.append("未识别到付款类型（报销/预付/支付）")
-    if not parsed["period_text"]:
-        warnings.append("未识别到费用期间")
-    if not parsed["amount"]:
-        warnings.append("未识别到付款金额")
-    if not chosen:
-        warnings.append("台账中没有匹配的合同，请先建立/导入合同")
-    elif parsed["contract_total"] and chosen["amount"] \
-            and abs(parsed["contract_total"] - chosen["amount"]) > 0.01:
-        warnings.append(f'文档中的合同总价 {_ct_fmt_amt(parsed["contract_total"])} 元'
-                        f'与台账合同金额 {_ct_fmt_amt(chosen["amount"])} 元不一致，请核对')
-    if chosen and parsed["txn_type"] and parsed["period_text"]:
-        dups = conn.execute(
-            """SELECT source, COUNT(*) n FROM contract_txns
-               WHERE contract_id=? AND txn_type=? AND COALESCE(period_text,'')=?
-               GROUP BY source""",
-            (chosen["id"], parsed["txn_type"], parsed["period_text"])).fetchall()
-        if any(r["source"] == "docx" for r in dups):
-            warnings.append("该期间批次此前已通过付款说明导入过，确认后将覆盖旧批次（不会重复累计）")
-        if any(r["source"] != "docx" for r in dups):
-            warnings.append("该合同下已有同类型同期间的登记批次（手动或表格导入），请注意避免重复入账")
-
-    if dry_run:
-        preview = None
-        if chosen and parsed["txn_type"] and parsed["period_text"] and parsed["amount"]:
-            texts = _ct_gen_texts(chosen, parsed["txn_type"], parsed["period_text"],
-                                  parsed["amount"], 0)
-            base = (chosen["written_off"] if CT_EFFECT[parsed["txn_type"]][1]
-                    else chosen["paid_amount"]) or 0
-            preview = {**texts, "cum_progress":
-                       ((base + parsed["amount"]) / chosen["amount"]) if chosen["amount"] else None}
-        conn.close()
-        parsed.pop("raw_text", None)
-        return {"dry_run": True, "parsed": parsed, "warnings": warnings,
-                "chosen_id": chosen["id"] if chosen else None,
-                "candidates": [{k: c[k] for k in
-                                ("id", "contract_key", "operator", "project_name", "amount",
-                                 "paid_amount", "written_off", "unwritten")} for c in cands],
-                "texts": preview}
-
-    missing = [w for w in warnings if w.startswith("未识别") or "没有匹配" in w]
-    if missing:
-        conn.close()
-        raise HTTPException(status_code=400, detail="；".join(missing))
-    tid = _ct_register_txn(conn, user, chosen, parsed["txn_type"], parsed["period_text"],
-                           parsed["amount"], note=f"识别自付款说明《{file.filename}》",
-                           apply_now=bool(apply_now), source="docx", dedupe=True)
-    conn.commit()
-    txn = dict(conn.execute("SELECT * FROM contract_txns WHERE id=?", (tid,)).fetchone())
-    contract = dict(conn.execute("SELECT * FROM contracts WHERE id=?",
-                                 (chosen["id"],)).fetchone())
-    conn.close()
-    txn["invoices"] = []
-    return {"dry_run": False, "ok": True, "txn": txn, "contract": contract,
-            "warnings": warnings}
-
-
-# ================================================================ 续建项目预算台账
-
-def _asset_fees(conn):
-    """按 合同 汇总月费用 O：{contract_key: {类别: 费用, "_total": 合计}}。"""
-    out = {}
-    for r in conn.execute(
-            """SELECT contract_key, category, SUM(line_fee) f
-               FROM assets GROUP BY contract_key, category"""):
-        d = out.setdefault(r["contract_key"], {"_total": 0.0})
-        d[r["category"]] = round(r["f"] or 0, 2)
-        d["_total"] = round(d["_total"] + (r["f"] or 0), 2)
-    return out
-
-
-def _compute_overview(conn):
-    """实时计算续建项目总览（项目级 + 下属合同行级）。纯读，无缓存。"""
-    from collections import OrderedDict
-    fees = _asset_fees(conn)
-    projs = {p["project_no"]: dict(p)
-             for p in conn.execute("SELECT * FROM projects").fetchall()}
-    groups = OrderedDict()
-    for c in conn.execute(
-            "SELECT * FROM contracts ORDER BY project_no, contract_key, id").fetchall():
-        groups.setdefault(c["project_no"], []).append(c)
-    result = []
-    for pno, cs in groups.items():
-        lines = []
-        for c in cs:
-            fee = fees.get(c["contract_key"], {})
-            m = project_calc.line_metrics(c, fee.get("_total", 0))
-            # 合同截止早于预付账期（剩余付款月份为负）= 已到期/历史合同行，
-            # 不计入续建项目汇总，仅标记展示
-            expired = m["G"] is not None and m["G"] < 0
-            lines.append({
-                "contract_id": c["id"], "contract_key": c["contract_key"],
-                "operator": c["operator"], "end_period": c["end_period"],
-                "prepay_period": c["prepay_period"],
-                "reimburse_period": c["reimburse_period"],
-                "unwritten": c["unwritten"], "payment_adjust": c["payment_adjust"] or 0,
-                "expired": expired,
-                "categories": {k: v for k, v in fee.items() if k != "_total"}, **m})
-        p = projs.get(pno, {})
-        active = [l for l in lines if not l["expired"]]
-        pm = project_calc.project_metrics(
-            active, p.get("annual_budget"), p.get("year_paid") or 0)
-        result.append({
-            "project_no": pno,
-            "project_name": p.get("project_name") or (cs[0]["project_name"] if cs else None),
-            "annual_budget": p.get("annual_budget"),
-            "year_paid": p.get("year_paid") or 0, "remark": p.get("remark"),
-            **pm, "contracts": lines})
-    return result
-
-
-@app.get("/api/projects/overview")
-def projects_overview(user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    data = _compute_overview(conn)
-    conn.close()
-    return {"projects": data}
-
-
-class ProjectReq(BaseModel):
-    project_name: Optional[str] = None
-    annual_budget: Optional[float] = None
-    year_paid: Optional[float] = None
-    remark: Optional[str] = None
-
-
-@app.put("/api/projects/{project_no}")
-def update_project(project_no: str, req: ProjectReq, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    exists = conn.execute("SELECT 1 FROM projects WHERE project_no=?",
-                          (project_no,)).fetchone()
-    if exists:
-        conn.execute(
-            """UPDATE projects SET project_name=?, annual_budget=?, year_paid=?,
-               remark=?, updated_at=? WHERE project_no=?""",
-            (req.project_name, req.annual_budget, req.year_paid or 0, req.remark,
-             now_str(), project_no))
-    else:
-        conn.execute(
-            """INSERT INTO projects (project_no, project_name, annual_budget, year_paid,
-               remark, updated_at) VALUES (?,?,?,?,?,?)""",
-            (project_no, req.project_name, req.annual_budget, req.year_paid or 0,
-             req.remark, now_str()))
-    log_op(conn, user, "project", "update", "续建项目", project_no, project_no,
-           description=f"年度预算={req.annual_budget}，年度已付款={req.year_paid}")
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-class AdjustReq(BaseModel):
-    payment_adjust: Optional[float] = 0
-
-
-@app.put("/api/contracts/{cid}/adjust")
-def update_contract_adjust(cid: int, req: AdjustReq, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    c = _ct_load(conn, cid)
-    conn.execute("UPDATE contracts SET payment_adjust=?, updated_at=? WHERE id=?",
-                 (req.payment_adjust or 0, now_str(), cid))
-    log_op(conn, user, "contract", "update", "合同", cid, c["contract_key"],
-           description=f"付款总额修正={req.payment_adjust}")
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-@app.post("/api/assets/import")
-async def import_assets(user=Depends(current_user), file: UploadFile = File(...),
-                        dry_run: int = 1):
-    """上传含「资产统计」页的 xlsx：dry_run=1 预览按合同+类别的月费用，0 正式导入（整表替换）。"""
-    require_group(user)
-    content = await file.read()
-    try:
-        parsed = assets_import.parse(content)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    if dry_run:
-        from collections import defaultdict
-        agg = defaultdict(float)
-        for a in parsed["assets"]:
-            agg[(a["contract_key"], a["category"])] += a["line_fee"]
-        items = [{"contract_key": k[0], "category": k[1], "monthly_fee": round(v, 2)}
-                 for k, v in sorted(agg.items())]
-        return {"dry_run": True, "count": parsed["count"], "lines": items}
-    conn = get_conn()
-    n, keys, newp = assets_import.import_into(conn, parsed, now_str())
-    log_op(conn, user, "asset", "import", "资产统计", None, file.filename,
-           description=f"导入资产 {n} 行，覆盖合同 {keys} 个，新建项目 {newp} 个")
-    conn.commit(); conn.close()
-    return {"dry_run": False, "inserted": n, "contracts": keys, "new_projects": newp}
-
-
-@app.get("/api/apply/{report_period}")
-def get_apply(report_period: str, user=Depends(current_user)):
-    """月度申报：给定申报期，列出各项目默认申请值（预计剩余付款总额 Z）与已存覆盖值。"""
-    require_group(user)
-    conn = get_conn()
-    ov = _compute_overview(conn)
-    saved = {r["project_no"]: dict(r) for r in conn.execute(
-        "SELECT * FROM apply_records WHERE report_period=?", (report_period,))}
-    items = []
-    for p in ov:
-        s = saved.get(p["project_no"])
-        items.append({
-            "project_no": p["project_no"], "project_name": p["project_name"],
-            "default_amount": p["payable"],          # 剩余应付款 = Σ max(0, G×O+P)
-            "amount": s["amount"] if s else p["payable"],
-            "apply_month": (s["apply_month"] if s else report_period),
-            "note": s["note"] if s else None, "saved": bool(s),
-            "fully_paid": p["fully_paid"], "missing_period": p["missing_period"],
-            "contracts": [{"contract_id": c["contract_id"], "contract_key": c["contract_key"],
-                           "operator": c["operator"], "end_period": c["end_period"],
-                           "prepay_period": c["prepay_period"],
-                           "reimburse_period": c["reimburse_period"], "O": c["O"],
-                           "payable": c["payable"], "expired": c["expired"]}
-                          for c in p["contracts"] if not c["expired"]]})
-    conn.close()
-    return {"report_period": report_period, "items": items}
-
-
-class ApplyReq(BaseModel):
-    items: Optional[list] = None     # [{project_no, amount(元或null删除), apply_month, note}]
-
-
-@app.put("/api/apply/{report_period}")
-def save_apply(report_period: str, req: ApplyReq, user=Depends(current_user)):
-    require_group(user)
-    conn = get_conn()
-    for it in (req.items or []):
-        pno = it.get("project_no")
-        if not pno:
-            continue
-        if it.get("amount") in (None, ""):
-            conn.execute("DELETE FROM apply_records WHERE report_period=? AND project_no=?",
-                         (report_period, pno))
-            continue
-        conn.execute(
-            """INSERT INTO apply_records
-               (report_period, project_no, apply_month, amount, note, created_by, created_at)
-               VALUES (?,?,?,?,?,?,?)
-               ON CONFLICT(report_period, project_no) DO UPDATE SET
-               amount=excluded.amount, apply_month=excluded.apply_month,
-               note=excluded.note""",
-            (report_period, pno, it.get("apply_month") or report_period,
-             round(float(it["amount"]), 2), it.get("note"), user["username"], now_str()))
-    log_op(conn, user, "apply", "save", "月度申报", report_period, report_period,
-           description=f"保存 {len(req.items or [])} 项")
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-
-@app.get("/api/apply/{report_period}/export")
-def export_apply(report_period: str, user=Depends(current_user)):
-    """导出月度申报 Excel，沿用 7月/8月 sheet 版式（万元、灰底宋体表头）。"""
-    require_group(user)
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT * FROM apply_records WHERE report_period=? ORDER BY project_no",
-        (report_period,)).fetchall()
-    names = {p["project_no"]: (p["project_name"] or "")
-             for p in conn.execute("SELECT project_no, project_name FROM projects")}
-    ovn = {p["project_no"]: p["project_name"] for p in _compute_overview(conn)}
-    conn.close()
-    items = [{"project_no": r["project_no"],
-              "project_name": names.get(r["project_no"]) or ovn.get(r["project_no"]) or "",
-              "amount": r["amount"] or 0,
-              "apply_month": r["apply_month"] or report_period} for r in rows]
-    buf = apply_export.build_workbook(report_period, items)
-    from urllib.parse import quote
-    name = f"信息化专线项目申报_{report_period}.xlsx"
-    return StreamingResponse(
-        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition":
-                 f"attachment; filename=apply_{report_period}.xlsx; "
-                 f"filename*=UTF-8''{quote(name)}"})
-
-
 # ================================================================ 实名卡开卡补号导入
 
 def _norm_key(s):
     return re.sub(r"\s", "", str(s or "")).upper()
 
 
-def _match_phone_rows(conn, rows):
+def _match_phone_rows(conn, rows, manage_unit=None):
     """把手机号明细行匹配到"待开卡"的实名卡。
     键优先级：设备编号 > 身份证(+业务场景/设备型号) > 姓名+单位。分不清 → ambiguous 交人工。"""
     from collections import Counter
-    pool = [dict(r) for r in conn.execute(
-        "SELECT * FROM realname_cards WHERE status='待开卡'").fetchall()]
+    pool_sql = "SELECT * FROM realname_cards WHERE status='待开卡'"
+    pool_params = []
+    if manage_unit:
+        pool_sql += " AND manage_unit=?"
+        pool_params.append(manage_unit)
+    pool = [dict(r) for r in conn.execute(pool_sql, pool_params).fetchall()]
     used = {}
     for r in conn.execute("""SELECT phone, user_name, user_unit FROM realname_cards
                              WHERE phone IS NOT NULL AND phone!='' AND status!='已注销'"""):
         used.setdefault(_norm_key(r["phone"]), (r["user_name"], r["user_unit"]))
 
+    file_phone_counts = Counter(
+        row.get("phone") for row in rows if row.get("phone"))
     items = []
     for i, row in enumerate(rows):
         card, method, cands = None, None, []
@@ -2804,7 +3172,17 @@ def _match_phone_rows(conn, rows):
                 cands = nm
 
         conflict = used.get(_norm_key(row.get("phone"))) if row.get("phone") else None
-        if not row.get("phone"):
+        validation_error = row.get("phone_error")
+        if not validation_error and row.get("name"):
+            validation_error = _validate_person_name(row.get("name"), "使用人姓名")
+        if not validation_error and row.get("id_card"):
+            validation_error = _validate_id_card(row.get("id_card"))
+        if validation_error:
+            status = "invalid_data"
+        elif row.get("phone") and file_phone_counts[row["phone"]] > 1:
+            status = "duplicate_phone"
+            validation_error = "手机号在本文件中重复"
+        elif not row.get("phone"):
             status = "no_phone"
         elif conflict:
             status = "conflict"
@@ -2816,7 +3194,9 @@ def _match_phone_rows(conn, rows):
             status = "unmatched"
         cand_cards = cands or ([card] if card else [])
         items.append({
-            "idx": i, "name": row.get("name"), "phone": row.get("phone"),
+            "idx": i, "row": row.get("row"), "name": row.get("name"),
+            "phone": row.get("phone"), "phone_raw": row.get("phone_raw"),
+            "validation_error": validation_error,
             "id_card": row.get("id_card"), "unit": row.get("unit"),
             "business_scene": row.get("business_scene"), "device_no": row.get("device_no"),
             "device_model": row.get("device_model"), "activated": row.get("activated"),
@@ -2840,15 +3220,25 @@ def _match_phone_rows(conn, rows):
 async def import_phones(user=Depends(current_user), file: UploadFile = File(...),
                         phone_col: int = -1):
     """上传开卡后手机号明细表 → 匹配"待开卡"的卡（预览，不落库）。phone_col 可指定号码列。"""
-    require_group(user)
+    require_permission(user, "realname.apply")
     content = await file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件不能超过10MB")
     try:
         parsed = phone_import.parse(content, phone_col if phone_col >= 0 else None)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if len(parsed["rows"]) > 2000:
+        raise HTTPException(status_code=400, detail="单次最多解析2000行开卡号码")
     conn = get_conn()
-    items, summary = _match_phone_rows(conn, parsed["rows"])
-    pending = conn.execute("SELECT COUNT(*) c FROM realname_cards WHERE status='待开卡'").fetchone()["c"]
+    scope_unit = user["unit"] if user["role"] == "branch" else None
+    items, summary = _match_phone_rows(conn, parsed["rows"], scope_unit)
+    pending_sql = "SELECT COUNT(*) c FROM realname_cards WHERE status='待开卡'"
+    pending_params = []
+    if scope_unit:
+        pending_sql += " AND manage_unit=?"
+        pending_params.append(scope_unit)
+    pending = conn.execute(pending_sql, pending_params).fetchone()["c"]
     conn.close()
     return {"sheet": parsed["sheet"], "columns": parsed["columns"],
             "phone_col": parsed["phone_col"], "phone_candidates": parsed["phone_candidates"],
@@ -2862,18 +3252,30 @@ class CommitPhonesReq(BaseModel):
 @app.post("/api/realname/commit-phones")
 def commit_phones(req: CommitPhonesReq, user=Depends(current_user)):
     """把确认后的 号码→待开卡 写入：只动待开卡且号码为空、且号码不与在用卡重复的。"""
-    require_group(user)
+    require_permission(user, "realname.apply")
     conn = get_conn()
-    written, skipped = 0, []
-    for a in (req.assignments or []):
+    assignments = list(req.assignments or [])
+    if len(assignments) > 500:
+        raise HTTPException(status_code=400, detail="单次最多补填500个号码")
+    written, skipped, seen_phones, seen_cards = 0, [], set(), set()
+    for a in assignments:
         cid = a.get("card_id")
         phone = phone_import.clean_phone(a.get("phone"))
         tag = {"card_id": cid, "phone": a.get("phone"), "name": a.get("name")}
-        if not cid or not phone:
-            skipped.append({**tag, "reason": "缺少卡或号码无效"}); continue
+        if not cid:
+            skipped.append({**tag, "reason": "缺少目标卡"}); continue
+        if not phone:
+            skipped.append({**tag, "reason": "手机号格式不正确（应为11位中国大陆手机号）"}); continue
+        if phone in seen_phones:
+            skipped.append({**tag, "reason": "手机号在本批次中重复"}); continue
+        if cid in seen_cards:
+            skipped.append({**tag, "reason": "同一张卡在本批次中被重复分配"}); continue
+        seen_phones.add(phone); seen_cards.add(cid)
         card = conn.execute("SELECT * FROM realname_cards WHERE id=?", (cid,)).fetchone()
         if not card:
             skipped.append({**tag, "reason": "卡不存在"}); continue
+        if user["role"] == "branch" and card["manage_unit"] != user["unit"]:
+            skipped.append({**tag, "reason": "只能补填本单位的卡"}); continue
         if card["status"] != "待开卡":
             skipped.append({**tag, "reason": f"卡状态为「{card['status']}」，非待开卡"}); continue
         if card["phone"]:
@@ -2903,9 +3305,10 @@ class FillPhoneReq(BaseModel):
 @app.post("/api/realname/{card_id}/fill-phone")
 def fill_phone(card_id: int, req: FillPhoneReq, user=Depends(current_user)):
     """运营商发号后补填号码：待开卡→正常。集团可补任意卡，分公司仅限本单位。"""
+    require_permission(user, "realname.apply")
     phone = phone_import.clean_phone(req.phone)
     if not phone:
-        raise HTTPException(status_code=400, detail="号码无效")
+        raise HTTPException(status_code=400, detail="手机号格式不正确（应为11位中国大陆手机号）")
     conn = get_conn()
     card = conn.execute("SELECT * FROM realname_cards WHERE id=?", (card_id,)).fetchone()
     if not card:
@@ -2968,8 +3371,8 @@ def on_startup():
     if not os.path.exists(DB_PATH):
         raise RuntimeError("未找到数据库，请先运行 import_data.py 导入数据")
     ensure_users()
+    ensure_permission_profiles()
     ensure_workflow_tables()
-    ensure_contract_tables()
 
 
 # 静态资源挂载在最后，避免遮蔽上面的 /api 路由

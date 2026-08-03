@@ -6,14 +6,12 @@ const State = {
   user: JSON.parse(localStorage.getItem('user') || 'null'),
   options: null,
   view: 'dashboard',
-  rn: { page: 1, size: 20, q: '', status: '', operator: '', manage_unit: '' },
+  rn: { page: 1, size: 20, q: '', status: '', operator: '', manage_unit: '', selected: new Map() },
   iot: { page: 1, size: 20, q: '', sim_status: '', operator: '', usage_desc: '' },
   app: { page: 1, size: 20, q: '', status: '', app_type: '', selected: new Set() },
   log: { page: 1, size: 20, q: '', module: '', action: '', date_from: '', date_to: '' },
   bill: { period: '', tab: 'stats', q: '', severe: 0, page: 1, size: 20, aperiod: '', apage: 1 },
-  contract: { q: '', operator: '' },
-  project: { expanded: {} },
-  applyM: { period: '' },
+  permissions: { q: '', selected: new Set(), data: null },
 };
 
 /* ---------------- 请求封装 ---------------- */
@@ -31,6 +29,59 @@ async function api(path, opts = {}) {
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (v) => v == null ? '' : String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const num = (n) => (n == null ? '-' : Number(n).toLocaleString('zh-CN'));
+
+function normalizeMobile(value) {
+  let s = String(value || '').trim().replace(/[０-９]/g, c => String(c.charCodeAt(0) - 0xFEE0));
+  s = s.replace(/[\s\-（）()]/g, '').replace(/^\+86/, '').replace(/^0086/, '');
+  if (/^86\d{11}$/.test(s)) s = s.slice(2);
+  return /^1[3-9]\d{9}$/.test(s) ? s : '';
+}
+
+function personNameError(value) {
+  const name = String(value || '').trim().replace(/\s+/g, ' ');
+  if (!name) return '使用人姓名不能为空';
+  if (name.length > 30) return '使用人姓名不能超过30个字符';
+  const isLetter = ch => /[\u3400-\u9FFF\uF900-\uFAFF]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase();
+  if (![...name].some(isLetter)) return '使用人姓名必须包含文字，不能填写纯数字或符号';
+  if (![...name].every(ch => isLetter(ch) || " ·•.'’-－".includes(ch))) return '使用人姓名不能包含数字及其他符号';
+  return '';
+}
+
+function idCardError(value) {
+  const id = String(value || '').trim().replace(/\s+/g, '').replace(/[０-９]/g, c => String(c.charCodeAt(0) - 0xFEE0)).toUpperCase();
+  if (!/^\d{17}[\dX]$/.test(id)) return '身份证号格式不正确（应为18位，末位可为X）';
+  const y = +id.slice(6, 10), m = +id.slice(10, 12), d = +id.slice(12, 14);
+  const born = new Date(y, m - 1, d);
+  if (born.getFullYear() !== y || born.getMonth() !== m - 1 || born.getDate() !== d) return '身份证号中的出生日期无效';
+  if (born > new Date()) return '身份证号中的出生日期不能晚于今天';
+  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const checks = '10X98765432';
+  const expected = checks[id.slice(0, 17).split('').reduce((sum, n, i) => sum + (+n) * weights[i], 0) % 11];
+  return id[17] === expected ? '' : '身份证号校验码不正确';
+}
+
+function applicantBoundaryError(form, contactKey = '__contact_phone') {
+  const nameError = personNameError(form.user_name);
+  if (nameError) return nameError;
+  const identityError = idCardError(form.id_card);
+  if (identityError) return identityError;
+  const contact = String(form[contactKey] || '').trim();
+  if (contact && !normalizeMobile(contact)) return '联系电话格式不正确（应为11位中国大陆手机号）';
+  return '';
+}
+
+function cardChangeBoundaryError(form) {
+  if (form.phone && !normalizeMobile(form.phone)) return '电话号格式不正确（应为11位中国大陆手机号）';
+  if (form.user_name) {
+    const nameError = personNameError(form.user_name);
+    if (nameError) return nameError;
+  }
+  if (form.id_card) {
+    const identityError = idCardError(form.id_card);
+    if (identityError) return identityError;
+  }
+  return '';
+}
 
 function toast(msg, kind = '') {
   const t = $('#toast'); t.textContent = msg; t.className = 'toast ' + kind;
@@ -51,7 +102,10 @@ $('#loginForm').addEventListener('submit', async (e) => {
   try {
     const r = await api('/login', { method: 'POST', body: JSON.stringify({
       username: $('#username').value.trim(), password: $('#password').value }) });
-    State.token = r.token; State.user = { username: r.username, role: r.role, unit: r.unit, display: r.display };
+    State.token = r.token; State.user = {
+      username: r.username, role: r.role, unit: r.unit, display: r.display,
+      permissions: r.permissions || [],
+    };
     localStorage.setItem('token', State.token);
     localStorage.setItem('user', JSON.stringify(State.user));
     await boot();
@@ -70,10 +124,20 @@ $('#logoutBtn').addEventListener('click', logout);
 // 从侧边栏直接进入某模块时，清空该模块筛选条件；
 // 而看板KPI/提醒条等「深链」是先设好 State 再调 switchView，不走这里，故筛选仍生效。
 const VIEW_RESET = {
-  realname: () => Object.assign(State.rn, { page: 1, q: '', status: '', operator: '', manage_unit: '' }),
+  realname: () => Object.assign(State.rn, {
+    page: 1, q: '', status: '', operator: '', manage_unit: '', selected: new Map(),
+  }),
   iot: () => Object.assign(State.iot, { page: 1, q: '', sim_status: '', operator: '', usage_desc: '' }),
   applications: () => Object.assign(State.app, { page: 1, q: '', status: '', app_type: '', selected: new Set() }),
 };
+const NAV_PERMISSION = {
+  dashboard: 'dashboard.view', realname: 'realname.view', iot: 'iot.view',
+  applications: 'applications.view', bills: 'bills.view',
+  permissions: 'permissions.manage', logs: 'logs.view',
+};
+function hasPerm(permission) {
+  return !!(State.user && (State.user.permissions || []).includes(permission));
+}
 document.querySelectorAll('.nav-item').forEach(el => {
   el.addEventListener('click', () => {
     const v = el.dataset.view;
@@ -82,9 +146,14 @@ document.querySelectorAll('.nav-item').forEach(el => {
   });
 });
 const VIEW_TITLE = { dashboard: '查询看板', realname: '实名制卡台账', iot: '物联网卡台账',
-  applications: '申请审批', bills: '账单分析', contracts: '合同费用台账（专线&通讯卡）',
-  projects: '续建项目预算台账', apply: '月度申报（信息化专线项目）', logs: '操作日志' };
+  applications: '申请审批', bills: '账单分析',
+  permissions: '权限管理', logs: '操作日志' };
 function switchView(v) {
+  const permission = NAV_PERMISSION[v];
+  if (permission && !hasPerm(permission)) {
+    $('#view').innerHTML = '<div class="empty">当前账号没有访问该功能的权限</div>';
+    return;
+  }
   State.view = v;
   document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === v));
   $('#crumb').textContent = VIEW_TITLE[v];
@@ -93,13 +162,15 @@ function switchView(v) {
   else if (v === 'iot') renderIot();
   else if (v === 'applications') renderApplications();
   else if (v === 'bills') renderBills();
-  else if (v === 'contracts') renderContracts();
-  else if (v === 'projects') renderProjects();
-  else if (v === 'apply') renderApply();
+  else if (v === 'permissions') renderPermissions();
   else if (v === 'logs') renderLogs();
 }
 
 async function refreshBadge() {
+  if (!hasPerm('applications.view')) {
+    $('#navBadge').classList.add('hidden');
+    return;
+  }
   try {
     const s = await api('/applications/stats');
     const b = $('#navBadge');
@@ -257,6 +328,9 @@ const RN_LABELS = {
 
 async function renderRealname() {
   const o = State.options, isGroup = State.user.role === 'group', st = State.rn;
+  const canApply = hasPerm('realname.apply');
+  const canManageApps = hasPerm('applications.manage');
+  const canBatchApply = canApply && canManageApps;
   $('#view').innerHTML = `
     <div class="page-head">
       <div><h1>实名制卡台账</h1><p>按状态、运营商和主管单位快速定位卡片；待开卡卡可直接补录号码。</p></div>
@@ -267,15 +341,17 @@ async function renderRealname() {
       <select id="rnOperator">${optSelect(o.rn_operator, st.operator, '全部运营商')}</select>
       ${isGroup ? `<select id="rnUnit">${optSelect(o.rn_manage_unit, st.manage_unit, '全部主管单位')}</select>` : ''}
       <div class="spacer"></div>
+      ${canBatchApply ? '<button class="btn-link" id="rnSelectFiltered">选择筛选结果</button><span class="muted" id="rnBatchSelected">已选 0 个号码</span><button class="btn-link hidden" id="rnBatchClear">清空</button><button class="btn-ghost" id="rnBatchApply" disabled>创建多人申请</button>' : ''}
       <details class="action-menu"><summary>更多操作</summary><div class="action-menu-pop">
-        <button id="rnTpl">下载导入模板</button><button id="rnImport">导入 Excel</button><button id="rnExport">导出当前筛选</button>
-        ${isGroup ? '<button id="rnPdf">导入申请单 PDF</button>' : ''}
-        ${isGroup ? '<button id="rnPhones">批量开卡补号</button>' : ''}
+        ${(canApply || canManageApps) ? '<button id="rnTpl">下载批量申请模板</button>' : ''}
+        ${canManageApps ? '<button id="rnImport">批量新增申请</button>' : ''}
+        <button id="rnExport">导出当前筛选</button>
+        ${canManageApps ? '<button id="rnPdf">导入申请单 PDF</button>' : ''}
+        ${canApply ? '<button id="rnPhones">批量开卡补号</button>' : ''}
       </div></details>
-      <button class="btn-primary" id="rnAdd">+ 新增卡</button>
-      <input type="file" id="rnFile" accept=".xlsx" style="display:none">
+      ${canApply ? '<button class="btn-primary" id="rnAdd">+ 新增卡申请</button>' : ''}
     </div>
-    <div class="table-wrap" id="rnTable"><div class="empty">加载中…</div></div>
+    <div class="table-wrap ledger-table-wrap" id="rnTable"><div class="empty">加载中…</div></div>
     <div class="pager" id="rnPager"></div>`;
 
   const reload = () => { st.page = 1; loadRealname(); };
@@ -284,14 +360,21 @@ async function renderRealname() {
   $('#rnStatus').addEventListener('change', e => { st.status = e.target.value; reload(); });
   $('#rnOperator').addEventListener('change', e => { st.operator = e.target.value; reload(); });
   if (isGroup) $('#rnUnit').addEventListener('change', e => { st.manage_unit = e.target.value; reload(); });
-  $('#rnAdd').addEventListener('click', () => editRealname(null));
-  $('#rnTpl').addEventListener('click', () => downloadFile('/realname/template'));
+  if (canApply) $('#rnAdd').addEventListener('click', createNewApplicationModal);
+  if (canApply || canManageApps) $('#rnTpl').addEventListener('click', () => downloadFile('/applications/new-template'));
   $('#rnExport').addEventListener('click', () => downloadFile('/realname/export?' + new URLSearchParams(
     { q: st.q, status: st.status, operator: st.operator, manage_unit: st.manage_unit })));
-  $('#rnImport').addEventListener('click', () => $('#rnFile').click());
-  if (isGroup) $('#rnPdf').addEventListener('click', () => importPdfModal(loadRealname));
-  if (isGroup) $('#rnPhones').addEventListener('click', () => importPhonesModal(loadRealname));
-  $('#rnFile').addEventListener('change', e => uploadImport('/realname/import', e.target.files[0], loadRealname));
+  if (canManageApps) $('#rnImport').addEventListener('click', importNewApplicationsModal);
+  if (canManageApps) $('#rnPdf').addEventListener('click', () => importPdfModal(loadRealname));
+  if (canApply) $('#rnPhones').addEventListener('click', () => importPhonesModal(loadRealname));
+  if (canBatchApply) $('#rnBatchApply').addEventListener('click', batchCardApplicationModal);
+  if (canBatchApply) $('#rnSelectFiltered').addEventListener('click', selectFilteredRealname);
+  if (canBatchApply) $('#rnBatchClear').addEventListener('click', () => {
+    State.rn.selected = new Map();
+    loadRealname();
+    syncRnBatchSelection();
+  });
+  syncRnBatchSelection();
   loadRealname();
 }
 
@@ -301,11 +384,20 @@ async function loadRealname() {
     manage_unit: st.manage_unit, page: st.page, size: st.size });
   const d = await api('/realname?' + qs.toString());
   const isGroup = State.user.role === 'group';
+  const canApply = hasPerm('realname.apply');
+  const canBatchApply = canApply && hasPerm('applications.manage');
+  const canBills = hasPerm('bills.view');
   if (!d.items.length) { $('#rnTable').innerHTML = '<div class="empty">没有符合条件的记录</div>'; $('#rnPager').innerHTML = ''; return; }
-  const rows = d.items.map(c => `
+  const rows = d.items.map(c => {
+    const pending = c.pending_application;
+    const eligible = c.status !== '待开卡' && c.status !== '已注销' && !pending;
+    if (pending) st.selected.delete(c.id);
+    return `
     <tr>
-      ${isGroup ? `<td><input type="checkbox" class="rn-ck" data-id="${c.id}"></td>` : ''}
-      <td>${statusTag(c.status)}</td>
+      ${canBatchApply ? `<td>${eligible
+        ? `<input type="checkbox" class="rn-batch-ck" data-id="${c.id}" ${st.selected.has(c.id) ? 'checked' : ''}>`
+        : (pending ? '<span class="muted" title="已有未办结申请">锁定</span>' : '')}</td>` : ''}
+      <td>${statusTag(c.status)}${pending ? ` <span class="tag warn" title="${esc(pending.app_no)}">${esc(APP_TYPE[pending.app_type] || '')}${pending.status === 'draft' ? '草稿' : '审批中'}</span>` : ''}</td>
       <td>${c.phone ? `<b>${esc(c.phone)}</b>` : '<span class="muted">（待补）</span>'}</td>
       <td>${esc(c.user_name)}</td>
       <td>${esc(c.position || '')}</td>
@@ -314,31 +406,210 @@ async function loadRealname() {
       ${isGroup ? `<td>${esc(c.manage_unit || '')}</td>` : ''}
       <td title="${esc(c.device_model)}">${esc(c.device_model || '-')}</td>
       <td>
-        ${c.status === '待开卡' ? `<button class="btn-link" data-act="fill" data-id="${c.id}" style="font-weight:700">补号</button>` : ''}
-        <button class="btn-link" data-act="edit" data-id="${c.id}">编辑</button>
-        <button class="btn-link" data-act="bill" data-id="${c.id}">账单</button>
-        ${c.status === '待开卡' ? '' : `<button class="btn-link" data-act="chg" data-id="${c.id}">变更申请</button>
-        <button class="btn-link" data-act="cancel" data-id="${c.id}">注销申请</button>`}
-        <button class="btn-link danger" data-act="del" data-id="${c.id}">删除</button>
+        ${pending ? `<button class="btn-link" data-batch="${esc(pending.batch_no || '')}">查看${pending.batch_no ? '批次' : '申请'}</button>` : ''}
+        ${!pending && canApply && c.status === '待开卡' ? `<button class="btn-link" data-act="fill" data-id="${c.id}" style="font-weight:700">补号</button>` : ''}
+        ${!pending && canApply && c.status !== '待开卡' && c.status !== '已注销' ? `<button class="btn-link" data-act="chg" data-id="${c.id}">变更申请</button>` : ''}
+        ${!pending && canApply && c.status !== '待开卡' && c.status !== '已停机' && c.status !== '已注销' ? `<button class="btn-link" data-act="suspend" data-id="${c.id}">停机申请</button>` : ''}
+        ${!pending && canApply && c.status !== '待开卡' && c.status !== '已注销' ? `<button class="btn-link danger" data-act="cancel" data-id="${c.id}">销卡申请</button>` : ''}
+        ${canBills ? `<button class="btn-link" data-act="bill" data-id="${c.id}">账单</button>` : ''}
+        ${!canApply && !canBills ? '<span class="muted">只读</span>' : ''}
       </td>
-    </tr>`).join('');
+    </tr>`; }).join('');
   $('#rnTable').innerHTML = `<table>
-    <thead><tr>${isGroup ? '<th><input type="checkbox" id="rnCkAll" title="全选本页"></th>' : ''}
-      <th>状态</th><th>电话号</th><th>使用人</th><th>岗位</th><th>使用人单位</th><th>运营商</th>
+    <thead><tr>${canBatchApply ? '<th><input type="checkbox" id="rnBatchCkAll" title="全选本页可申请号码"></th>' : ''}<th>状态</th><th>电话号</th><th>使用人</th><th>岗位</th><th>使用人单位</th><th>运营商</th>
       ${isGroup ? '<th>主管单位</th>' : ''}<th>绑定设备</th><th>操作</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
   $('#rnTable').querySelectorAll('button[data-act]').forEach(b => b.addEventListener('click', () => {
     const id = +b.dataset.id, item = d.items.find(x => x.id === id);
-    if (b.dataset.act === 'edit') editRealname(item);
-    else if (b.dataset.act === 'del') delRealname(item);
-    else if (b.dataset.act === 'bill') showBills(item);
+    if (b.dataset.act === 'bill') showBills(item);
     else if (b.dataset.act === 'chg') applyChange(item);
+    else if (b.dataset.act === 'suspend') applySuspend(item);
     else if (b.dataset.act === 'cancel') applyCancel(item);
     else if (b.dataset.act === 'fill') fillPhone(item);
   }));
+  $('#rnTable').querySelectorAll('button[data-batch]').forEach(button => button.addEventListener('click', () => {
+    const batchNo = button.dataset.batch;
+    if (batchNo) {
+      switchView('applications');
+      setTimeout(() => showApplicationBatch(batchNo), 80);
+    } else {
+      switchView('applications');
+    }
+  }));
+  if (canBatchApply) {
+    d.items.forEach(item => {
+      if (st.selected.has(item.id)) st.selected.set(item.id, item);
+    });
+    const checks = [...$('#rnTable').querySelectorAll('.rn-batch-ck')];
+    const all = $('#rnBatchCkAll');
+    all.checked = checks.length > 0 && checks.every(ck => ck.checked);
+    all.addEventListener('change', () => {
+      checks.forEach(ck => {
+        ck.checked = all.checked;
+        const item = d.items.find(row => row.id === +ck.dataset.id);
+        if (all.checked) st.selected.set(item.id, item);
+        else st.selected.delete(item.id);
+      });
+      syncRnBatchSelection();
+    });
+    checks.forEach(ck => ck.addEventListener('change', () => {
+      const item = d.items.find(row => row.id === +ck.dataset.id);
+      if (ck.checked) st.selected.set(item.id, item);
+      else st.selected.delete(item.id);
+      all.checked = checks.length > 0 && checks.every(itemCk => itemCk.checked);
+      syncRnBatchSelection();
+    }));
+    syncRnBatchSelection();
+  }
   renderPager('#rnPager', d, State.rn, loadRealname);
-  if (isGroup) wireBatchSelect('rn', d.items, '/realname/batch-delete', loadRealname,
-    id => { const c = d.items.find(x => x.id === id); return `${c.user_name || ''} ${c.phone || '(无号)'}`; });
+}
+
+function syncRnBatchSelection() {
+  const selected = State.rn.selected || new Map();
+  const count = selected.size;
+  const text = $('#rnBatchSelected');
+  const button = $('#rnBatchApply');
+  const clear = $('#rnBatchClear');
+  if (text) text.textContent = `已选 ${count} 个号码`;
+  if (clear) clear.classList.toggle('hidden', count === 0);
+  if (button) {
+    button.disabled = count === 0;
+    button.textContent = count ? `创建多人申请（${count}）` : '创建多人申请';
+  }
+}
+
+async function selectFilteredRealname() {
+  const st = State.rn;
+  try {
+    const qs = new URLSearchParams({
+      q: st.q, status: st.status, operator: st.operator, manage_unit: st.manage_unit,
+      page: 1, size: 200,
+    });
+    const result = await api('/realname?' + qs.toString());
+    const eligible = result.items.filter(item =>
+      item.status !== '待开卡' && item.status !== '已注销' && !item.pending_application);
+    if (!eligible.length) {
+      toast('当前筛选结果中没有可创建申请的号码', 'err');
+      return;
+    }
+    const chosen = eligible.slice(0, 100);
+    State.rn.selected = new Map(chosen.map(item => [item.id, item]));
+    loadRealname();
+    syncRnBatchSelection();
+    toast(eligible.length > 100 || result.total > 200
+      ? `已选择前100个可申请号码；单次申请最多100人`
+      : `已选择当前筛选中的 ${chosen.length} 个可申请号码`, 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+function batchCardApplicationModal() {
+  const items = [...(State.rn.selected || new Map()).values()];
+  if (!items.length) return;
+  if (items.length > 100) {
+    toast('单次多人申请最多选择100个号码', 'err');
+    return;
+  }
+  const units = [...new Set(items.map(item => item.manage_unit || ''))];
+  const unitCounts = units.map(unit => ({
+    unit: unit || '集团', count: items.filter(item => (item.manage_unit || '') === unit).length,
+  }));
+  const previewRows = items.slice(0, 20).map((item, index) => `<tr>
+    <td>${index + 1}</td><td><b>${esc(item.phone || '（无号码）')}</b></td>
+    <td>${esc(item.user_name || '')}</td><td>${esc(item.user_unit || '')}</td>
+    <td>${statusTag(item.status)}</td></tr>`).join('');
+  const body = `
+    <div class="muted" style="margin-bottom:10px">已选择 <b>${items.length}</b> 个号码。本步骤只保存草稿，不会立即推送 OA；请在申请审批页复核后提交。</div>
+    <div class="batch-unit-summary">${unitCounts.map(item => `<span class="tag blue">${esc(item.unit)} · ${item.count}人</span>`).join('')}
+      ${unitCounts.length > 1 ? '<span class="muted">将自动按主管单位拆分为多个批次</span>' : ''}</div>
+    <div class="table-wrap batch-card-preview"><table>
+      <thead><tr><th>#</th><th>号码</th><th>使用人</th><th>使用人单位</th><th>当前状态</th></tr></thead>
+      <tbody>${previewRows}</tbody></table></div>
+    ${items.length > 20 ? `<div class="muted" style="margin:6px 0 12px">仅预览前20人，另有 ${items.length - 20} 人已选择。</div>` : ''}
+    <h4 class="mod-sec">多人申请信息</h4>
+    <div class="form-grid">
+      <div class="fld"><label>申请类型 *</label><select name="__type" id="rnBatchType">
+        <option value="change">批量变更</option><option value="suspend">批量停机保号</option><option value="cancel">批量销卡</option>
+      </select></div>
+      <div class="fld"><label>主管单位</label><input value="${esc(unitCounts.length === 1 ? unitCounts[0].unit : `自动拆分为${unitCounts.length}个单位批次`)}" readonly></div>
+      <div class="fld"><label>申请部门 *</label><input name="__apply_dept" value="${esc(unitCounts.length === 1 ? unitCounts[0].unit : '按主管单位自动填写')}" ${unitCounts.length > 1 ? 'readonly' : ''}></div>
+      <div class="fld"><label>申请人(经办) *</label><input name="__submit_applicant" value="${esc(State.user.display || '')}"></div>
+      <div class="fld full"><label>申请事由 *</label><textarea name="__reason" placeholder="说明本次多人申请的统一事由"></textarea></div>
+    </div>
+    <div id="rnBatchChangeFields">
+      <h4 class="mod-sec">统一变更内容（至少填写一项）</h4>
+      <div class="muted" style="margin-bottom:8px">以下内容会统一应用到所有已选号码；留空表示保持不变，勾选“清空”可删除原值。姓名、身份证号等个人字段不会批量覆盖。</div>
+      <div class="form-grid">
+        <div class="fld"><label>运营商 <span class="clear-field"><input type="checkbox" name="__clear_operator">清空</span></label><select name="__operator">${optSelect(State.options.rn_operator || [], '', '保持不变')}</select></div>
+        <div class="fld"><label>固定套餐 <span class="clear-field"><input type="checkbox" name="__clear_package">清空</span></label><input name="__package" placeholder="留空表示保持不变"></div>
+        <div class="fld full"><label>访问系统 <span class="clear-field"><input type="checkbox" name="__clear_access_system">清空</span></label><input name="__access_system" placeholder="留空表示保持不变"></div>
+        <div class="fld full"><label>业务场景 <span class="clear-field"><input type="checkbox" name="__clear_business_scene">清空</span></label><textarea name="__business_scene" placeholder="留空表示保持不变"></textarea></div>
+        <div class="fld full"><label>备注 <span class="clear-field"><input type="checkbox" name="__clear_remark">清空</span></label><textarea name="__remark" placeholder="留空表示保持不变"></textarea></div>
+      </div>
+    </div>`;
+  openModal('创建多人实名卡申请', body, async (form) => {
+    const required = [
+      ['__apply_dept', '申请部门'], ['__submit_applicant', '申请人(经办)'],
+      ['__reason', '申请事由'],
+    ];
+    const missing = required.filter(([key]) => !(form[key] || '').trim()).map(([, label]) => label);
+    if (missing.length) {
+      toast('请填写：' + missing.join('、'), 'err');
+      return false;
+    }
+    const payloadPatch = {};
+    if (form.__type === 'change') {
+      const mapping = {
+        __operator: 'operator', __package: 'package', __access_system: 'access_system',
+        __business_scene: 'business_scene', __remark: 'remark',
+      };
+      Object.entries(mapping).forEach(([source, target]) => {
+        const value = (form[source] || '').trim();
+        const clear = $(`#modalBody [name=__clear_${target}]`);
+        if (clear && clear.checked) payloadPatch[target] = { clear: true };
+        else if (value) payloadPatch[target] = value;
+      });
+      if (!Object.keys(payloadPatch).length) {
+        toast('批量变更至少填写一项统一变更内容', 'err');
+        return false;
+      }
+    }
+    const result = await api('/applications/batch-cards', {
+      method: 'POST',
+      body: JSON.stringify({
+        card_ids: items.map(item => item.id),
+        app_type: form.__type,
+        payload_patch: payloadPatch,
+        apply_dept: form.__apply_dept,
+        submit_applicant: form.__submit_applicant,
+        reason: form.__reason,
+      }),
+    });
+    State.rn.selected = new Map();
+    syncRnBatchSelection();
+    refreshBadge();
+    const typeLabel = { change: '变更', suspend: '停机', cancel: '销卡' }[form.__type];
+    toast(`已保存${result.count}人${typeLabel}草稿${result.batch_count > 1 ? `，自动拆为${result.batch_count}批` : ''}`, 'ok');
+    setTimeout(() => switchView('applications'), 80);
+    return true;
+  });
+  const type = $('#rnBatchType');
+  const toggleChange = () => {
+    $('#rnBatchChangeFields').classList.toggle('hidden', type.value !== 'change');
+  };
+  type.addEventListener('change', toggleChange);
+  toggleChange();
+  $('#rnBatchChangeFields').querySelectorAll('.clear-field input').forEach(checkbox => {
+    checkbox.addEventListener('change', () => {
+      const field = checkbox.name.replace('__clear_', '__');
+      const input = $(`#modalBody [name=${field}]`);
+      if (input) {
+        input.disabled = checkbox.checked;
+        if (checkbox.checked) input.value = '';
+      }
+    });
+  });
 }
 
 /* ---- 批量选择/删除（实名、物联网共用） ---- */
@@ -374,45 +645,88 @@ function wireBatchSelect(prefix, items, delPath, reload, labelFn) {
   bar();
 }
 
-function editRealname(item) {
-  const o = State.options, isGroup = State.user.role === 'group';
-  const v = item || { status: '正常' };
-  const sel = (name, list) => `<select name="${name}">${['', ...list].map(x =>
-    `<option value="${esc(x)}" ${x === (v[name] || '') ? 'selected' : ''}>${x || '（请选择）'}</option>`).join('')}</select>`;
-  const inp = (name, extra = '') => `<input name="${name}" value="${esc(v[name] || '')}" ${extra}>`;
-  const ta = (name) => `<textarea name="${name}">${esc(v[name] || '')}</textarea>`;
-  const body = `<div class="form-grid">
-    <div class="fld"><label>电话号 *</label>${inp('phone')}</div>
-    <div class="fld"><label>运营商</label>${sel('operator', o.rn_operator)}</div>
-    <div class="fld"><label>使用人姓名 *</label>${inp('user_name')}</div>
-    <div class="fld"><label>身份证号</label>${inp('id_card')}</div>
-    <div class="fld"><label>岗位</label>${inp('position')}</div>
-    <div class="fld"><label>使用人单位</label>${inp('user_unit')}</div>
-    <div class="fld full"><label>业务场景</label>${ta('business_scene')}</div>
-    <div class="fld full"><label>访问系统</label>${ta('access_system')}</div>
-    <div class="fld"><label>APN</label>${inp('apn')}</div>
-    <div class="fld"><label>固定套餐</label>${inp('package')}</div>
-    <div class="fld"><label>绑定设备名称/型号</label>${inp('device_model')}</div>
-    <div class="fld"><label>绑定设备编号</label>${inp('device_no')}</div>
-    <div class="fld"><label>设备安装地点</label>${inp('device_location')}</div>
-    <div class="fld"><label>双卡双待</label>${sel('dual_sim', ['支持', '不支持'])}</div>
-    <div class="fld"><label>连续性要求</label>${sel('continuity', ['高', '中', '低'])}</div>
-    <div class="fld"><label>使用状态</label>${sel('status', o.rn_status.length ? o.rn_status : ['正常', '已停机', '已注销', '待核实'])}</div>
-    ${isGroup ? `<div class="fld"><label>主管单位</label>${sel('manage_unit', o.rn_manage_unit)}</div>` : ''}
-    <div class="fld full"><label>备注</label>${ta('remark')}</div>
-  </div>`;
-  openModal(item ? '编辑实名制卡' : '新增实名制卡', body, async (form) => {
-    if (!form.phone || !form.user_name) { toast('电话号和使用人为必填', 'err'); return false; }
-    if (item) await api('/realname/' + item.id, { method: 'PUT', body: JSON.stringify(form) });
-    else await api('/realname', { method: 'POST', body: JSON.stringify(form) });
-    toast('保存成功', 'ok'); loadRealname(); return true;
+function createNewApplicationModal() {
+  const isGroup = State.user.role === 'group';
+  const units = (State.options && State.options.rn_manage_unit) || [];
+  const unitField = isGroup ? `<div class="fld"><label>申请单位 *</label>
+    <select name="manage_unit">${optSelect(units, '', '请选择申请单位')}</select></div>` : '';
+  const body = `<div class="muted" style="margin-bottom:10px">此处只登记新增开卡申请，不直接写入台账。负责人补齐管理员信息并提交 OA，审批通过后才生成待开卡记录。</div>
+    <div class="form-grid">
+      <div class="fld"><label>使用人姓名 *</label><input name="user_name" maxlength="30" autocomplete="off"></div>
+      ${unitField}
+      <div class="fld"><label>身份证号 *</label><input name="id_card" maxlength="18"></div>
+      <div class="fld"><label>现单位/部门 *</label><input name="user_unit"></div>
+      <div class="fld"><label>职务</label><input name="position"></div>
+      <div class="fld"><label>通信连续性要求 *</label>
+        <select name="continuity"><option value="">（请选择）</option><option>高</option><option>中</option><option>低</option></select></div>
+      <div class="fld full"><label>业务场景 *</label><textarea name="business_scene"></textarea></div>
+      <div class="fld"><label>是否单位配发设备 *</label>
+        <select name="is_unit_device"><option value="">（请选择）</option><option>是</option><option>否</option></select></div>
+      <div class="fld"><label>绑定设备型号（单位配发时必填）</label><input name="device_model"></div>
+      <div class="fld"><label>绑定设备编号</label><input name="device_no"></div>
+      <div class="fld"><label>绑定设备地点</label><input name="device_location"></div>
+      <div class="fld"><label>联系电话</label><input name="__contact_phone" maxlength="20" inputmode="tel" placeholder="11位手机号"></div>
+      <div class="fld full"><label>申请事由</label><textarea name="__reason"></textarea></div>
+    </div>`;
+  openModal('新增实名卡申请', body, async (form) => {
+    const required = [['user_name', '使用人姓名'], ['id_card', '身份证号'],
+      ['user_unit', '现单位/部门'], ['business_scene', '业务场景'],
+      ['continuity', '通信连续性要求'], ['is_unit_device', '是否单位配发设备']];
+    if (isGroup) required.push(['manage_unit', '申请单位']);
+    const missing = required.filter(([key]) => !(form[key] || '').trim()).map(([, label]) => label);
+    if (missing.length) { toast('请填写：' + missing.join('、'), 'err'); return false; }
+    const boundaryError = applicantBoundaryError(form);
+    if (boundaryError) { toast(boundaryError, 'err'); return false; }
+    if (form.is_unit_device === '是' && !(form.device_model || '').trim()) {
+      toast('单位配发设备时，绑定设备型号必填', 'err'); return false;
+    }
+    const payload = {};
+    ['user_name', 'id_card', 'user_unit', 'position', 'business_scene', 'continuity',
+      'is_unit_device', 'device_model', 'device_no', 'device_location'].forEach(k => { payload[k] = form[k]; });
+    if (isGroup) payload.manage_unit = form.manage_unit;
+    const r = await api('/applications', { method: 'POST', body: JSON.stringify({
+      app_type: 'new', payload, contact_phone: form.__contact_phone, reason: form.__reason,
+    }) });
+    toast(`申请 ${r.app_no} 已加入申请审批页`, 'ok');
+    refreshBadge(); return true;
   });
 }
 
-async function delRealname(item) {
-  if (!confirm(`确认删除 ${item.user_name || ''} 的卡 ${item.phone}？此操作会从台账移除该记录。`)) return;
-  await api('/realname/' + item.id, { method: 'DELETE' });
-  toast('已删除', 'ok'); loadRealname();
+function importNewApplicationsModal() {
+  const isGroup = State.user.role === 'group';
+  const units = (State.options && State.options.rn_manage_unit) || [];
+  const body = `<div class="muted" style="margin-bottom:12px">请使用“实名卡批量新增申请模板”。系统会先校验全部行，全部通过后才一次性加入申请审批页。</div>
+    <div class="form-grid">
+      ${isGroup ? `<div class="fld"><label>申请单位 *</label><select name="__unit">${optSelect(units, '', '请选择申请单位')}</select></div>` : ''}
+      <div class="fld ${isGroup ? '' : 'full'}"><label>填写后的模板 *</label><input type="file" name="__file" accept=".xlsx"></div>
+      <div class="fld full"><div id="batchImportErrors" class="batch-import-errors hidden"></div></div>
+    </div>`;
+  openModal('批量新增实名卡申请', body, async (form) => {
+    const errorBox = $('#batchImportErrors');
+    errorBox.classList.add('hidden'); errorBox.textContent = '';
+    const fileInput = $('#modalBody input[name=__file]');
+    const file = fileInput && fileInput.files[0];
+    if (!file) { toast('请选择填写后的模板', 'err'); return false; }
+    if (isGroup && !form.__unit) { toast('请选择申请单位', 'err'); return false; }
+    const fd = new FormData();
+    fd.append('file', file);
+    const qs = isGroup ? `?apply_unit=${encodeURIComponent(form.__unit)}` : '';
+    const res = await fetch('/api/applications/import-new' + qs, {
+      method: 'POST', headers: { 'X-Token': State.token }, body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      errorBox.textContent = data.detail || '导入失败';
+      errorBox.classList.remove('hidden');
+      return false;
+    }
+    toast(`已导入 ${data.imported} 条待提交申请`, 'ok');
+    refreshBadge();
+    if (State.view === 'applications') {
+      State.app.page = 1; loadApplications(); renderApplicationWorkspace();
+    }
+    return true;
+  });
 }
 
 /* 待开卡补号：运营商发号后录入号码，状态转「正常」 */
@@ -424,6 +738,7 @@ function fillPhone(item) {
   openModal('开卡补号 · ' + (item.user_name || ''), body, async (form) => {
     const phone = (form.__phone || '').trim();
     if (!phone) { toast('请填写号码', 'err'); return false; }
+    if (!normalizeMobile(phone)) { toast('手机号格式不正确（应为11位中国大陆手机号）', 'err'); return false; }
     await api(`/realname/${item.id}/fill-phone`, { method: 'POST', body: JSON.stringify({ phone }) });
     toast('已补号，状态转为「正常」', 'ok');
     refreshBadge(); loadRealname(); return true;
@@ -444,7 +759,7 @@ async function showBills(item) {
 
 /* ---------------- 物联网卡 ---------------- */
 async function renderIot() {
-  const o = State.options, isGroup = State.user.role === 'group', st = State.iot;
+  const o = State.options, canManage = hasPerm('iot.manage'), st = State.iot;
   $('#view').innerHTML = `
     <div class="toolbar">
       <input class="search" id="iotQ" placeholder="搜索 ICCID/MSISDN/项目编号/用途" value="${esc(st.q)}">
@@ -452,10 +767,10 @@ async function renderIot() {
       <select id="iotOperator">${optSelect(o.iot_operator, st.operator, '全部运营商')}</select>
       <select id="iotUsage">${optSelect(o.iot_usage, st.usage_desc, '全部用途')}</select>
       <div class="spacer"></div>
-      <details class="action-menu"><summary>更多操作</summary><div class="action-menu-pop"><button id="iotExport">导出当前筛选</button>${isGroup ? '<button id="iotPdf">导入申请单 PDF</button>' : ''}</div></details>
-      ${isGroup ? '<button class="btn-primary" id="iotAdd">+ 新增卡</button>' : '<span class="muted">物联网卡由集团统一维护</span>'}
+      <details class="action-menu"><summary>更多操作</summary><div class="action-menu-pop"><button id="iotExport">导出当前筛选</button>${canManage && hasPerm('applications.manage') ? '<button id="iotPdf">导入申请单 PDF</button>' : ''}</div></details>
+      ${canManage ? '<button class="btn-primary" id="iotAdd">+ 新增卡</button>' : '<span class="muted">当前账号仅有查看权限</span>'}
     </div>
-    <div class="table-wrap" id="iotTable"><div class="empty">加载中…</div></div>
+    <div class="table-wrap ledger-table-wrap" id="iotTable"><div class="empty">加载中…</div></div>
     <div class="pager" id="iotPager"></div>`;
   const reload = () => { st.page = 1; loadIot(); };
   $('#iotQ').addEventListener('input', debounce(e => { st.q = e.target.value.trim(); reload(); }, 400));
@@ -464,20 +779,20 @@ async function renderIot() {
   $('#iotUsage').addEventListener('change', e => { st.usage_desc = e.target.value; reload(); });
   $('#iotExport').addEventListener('click', () => downloadFile('/iot/export?' + new URLSearchParams(
     { q: st.q, sim_status: st.sim_status, operator: st.operator, usage_desc: st.usage_desc })));
-  if (isGroup) $('#iotAdd').addEventListener('click', () => editIot(null));
-  if (isGroup) $('#iotPdf').addEventListener('click', () => importPdfModal(loadIot));
+  if (canManage) $('#iotAdd').addEventListener('click', () => editIot(null));
+  if (canManage && hasPerm('applications.manage')) $('#iotPdf').addEventListener('click', () => importPdfModal(loadIot));
   loadIot();
 }
 
 async function loadIot() {
-  const st = State.iot, isGroup = State.user.role === 'group';
+  const st = State.iot, canManage = hasPerm('iot.manage');
   const qs = new URLSearchParams({ q: st.q, sim_status: st.sim_status, operator: st.operator,
     usage_desc: st.usage_desc, page: st.page, size: st.size });
   const d = await api('/iot?' + qs.toString());
   if (!d.items.length) { $('#iotTable').innerHTML = '<div class="empty">没有符合条件的记录</div>'; $('#iotPager').innerHTML = ''; return; }
   const rows = d.items.map(c => `
     <tr>
-      ${isGroup ? `<td><input type="checkbox" class="iot-ck" data-id="${c.id}"></td>` : ''}
+      ${canManage ? `<td><input type="checkbox" class="iot-ck" data-id="${c.id}"></td>` : ''}
       <td>${statusTag(c.sim_status)}</td>
       <td>${esc(c.msisdn || '')}</td>
       <td style="font-size:12px">${esc(c.iccid || '')}</td>
@@ -486,19 +801,19 @@ async function loadIot() {
       <td>${esc(c.package || '')}</td>
       <td>${esc(c.project_no || '')}</td>
       <td>${esc((c.open_time || '').slice(0, 10))}</td>
-      <td>${isGroup ? `<button class="btn-link" data-act="edit" data-id="${c.id}">编辑</button>
+      <td>${canManage ? `<button class="btn-link" data-act="edit" data-id="${c.id}">编辑</button>
         <button class="btn-link danger" data-act="del" data-id="${c.id}">删除</button>` : '<span class="muted">只读</span>'}</td>
     </tr>`).join('');
   $('#iotTable').innerHTML = `<table>
-    <thead><tr>${isGroup ? '<th><input type="checkbox" id="iotCkAll" title="全选本页"></th>' : ''}
+    <thead><tr>${canManage ? '<th><input type="checkbox" id="iotCkAll" title="全选本页"></th>' : ''}
       <th>状态</th><th>MSISDN</th><th>ICCID</th><th>运营商</th><th>用途</th><th>套餐</th><th>项目编号</th><th>开卡时间</th><th>操作</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
-  if (isGroup) $('#iotTable').querySelectorAll('button[data-act]').forEach(b => b.addEventListener('click', () => {
+  if (canManage) $('#iotTable').querySelectorAll('button[data-act]').forEach(b => b.addEventListener('click', () => {
     const item = d.items.find(x => x.id === +b.dataset.id);
     b.dataset.act === 'edit' ? editIot(item) : delIot(item);
   }));
   renderPager('#iotPager', d, State.iot, loadIot);
-  if (isGroup) wireBatchSelect('iot', d.items, '/iot/batch-delete', loadIot,
+  if (canManage) wireBatchSelect('iot', d.items, '/iot/batch-delete', loadIot,
     id => { const c = d.items.find(x => x.id === id); return c.msisdn || c.iccid || '(空卡)'; });
 }
 
@@ -569,22 +884,23 @@ async function loadPhonePreview(st, onDone) {
   const S = d.summary || {};
   const badge = (k, label, cls) => S[k] ? `<span class="tag ${cls}">${label} ${S[k]}</span>` : '';
   const colOpts = d.columns.map((c, i) => `<option value="${i}" ${i === d.phone_col ? 'selected' : ''}>${esc(c || ('列' + (i + 1)))}</option>`).join('');
-  const stBadge = it => ({ auto: '<span class="tag ok">自动匹配</span>', ambiguous: '<span class="tag warn">需人工指定</span>', unmatched: '<span class="tag gray">无待开卡</span>', conflict: '<span class="tag danger">号码冲突</span>', no_phone: '<span class="tag gray">无号码</span>' }[it.status] || '');
+  const stBadge = it => ({ auto: '<span class="tag ok">自动匹配</span>', ambiguous: '<span class="tag warn">需人工指定</span>', unmatched: '<span class="tag gray">无待开卡</span>', conflict: '<span class="tag danger">号码冲突</span>', no_phone: '<span class="tag gray">无号码</span>', invalid_data: '<span class="tag danger">数据不合法</span>', duplicate_phone: '<span class="tag danger">表内重复</span>' }[it.status] || '');
   const rowHtml = it => {
     let action = '';
     if (it.status === 'auto') { const c = it.candidates[0] || {}; action = `<label><input type="checkbox" class="ph-inc" data-idx="${it.idx}" checked> 配 ${esc(c.user_name || '')}（${esc(c.user_unit || '')}）· ${esc(it.method || '')}</label>`; }
     else if (it.status === 'ambiguous') { action = `<select class="ph-pick" data-idx="${it.idx}"><option value="">— 暂不导入 —</option>${it.candidates.map(c => `<option value="${c.card_id}">${esc(c.user_name || '')}（${esc(c.user_unit || '')}）${c.device_no ? '·' + esc(c.device_no) : ''}${c.business_scene ? '·' + esc((c.business_scene || '').slice(0, 12)) : ''}</option>`).join('')}</select>`; }
     else if (it.status === 'conflict') action = `<span class="muted">已被 ${esc(it.conflict_holder || '')} 占用，跳过</span>`;
     else if (it.status === 'unmatched') action = `<span class="muted">找不到对应待开卡（可先导 PDF）</span>`;
+    else if (it.status === 'invalid_data' || it.status === 'duplicate_phone') action = `<span class="muted">第 ${esc(it.row || '')} 行：${esc(it.validation_error || '数据不合法')}</span>`;
     else action = `<span class="muted">该行无号码</span>`;
     return `<tr>
-      <td>${esc(it.name || '')}</td><td>${esc(it.phone || '')}</td>
+      <td>${esc(it.name || '')}</td><td>${esc(it.phone || it.phone_raw || '')}</td>
       <td title="${esc(it.business_scene || '')}">${esc(it.device_no || '') || '<span class="muted">-</span>'}</td>
       <td>${stBadge(it)}</td><td>${action}</td></tr>`;
   };
   $('#phPreview').innerHTML = `
     <div style="margin-bottom:8px;font-size:13px">待开卡库存 <b>${d.pending_cards}</b> 张 · 表内 <b>${d.count}</b> 行 ·
-      ${badge('auto', '自动', 'ok')} ${badge('ambiguous', '需指定', 'warn')} ${badge('conflict', '冲突', 'danger')} ${badge('unmatched', '无待开卡', 'gray')} ${badge('no_phone', '无号码', 'gray')}</div>
+      ${badge('auto', '自动', 'ok')} ${badge('ambiguous', '需指定', 'warn')} ${badge('conflict', '冲突', 'danger')} ${badge('invalid_data', '格式错误', 'danger')} ${badge('duplicate_phone', '表内重复', 'danger')} ${badge('unmatched', '无待开卡', 'gray')} ${badge('no_phone', '无号码', 'gray')}</div>
     <div style="margin-bottom:8px;font-size:12px">要写入的号码列：<select id="phCol">${colOpts}</select> <span class="muted">（选错可切换，例如新旧两个号码列）</span></div>
     <div class="table-wrap" style="max-height:340px"><table>
       <thead><tr><th>使用人</th><th>号码</th><th>设备编号</th><th>匹配</th><th>对应待开卡 / 处理</th></tr></thead>
@@ -700,12 +1016,28 @@ function openModal(title, bodyHtml, onSave, readonly) {
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = bodyHtml;
   $('#modal').classList.remove('hidden');
+  $('#modalSave').disabled = false;
+  $('#modalSave').textContent = '保存';
   $('#modalSave').style.display = readonly ? 'none' : '';
   $('#modalSave').onclick = async () => {
+    const saveButton = $('#modalSave');
+    const originalText = saveButton.textContent;
+    saveButton.disabled = true;
+    saveButton.textContent = '处理中…';
     const form = {};
     $('#modalBody').querySelectorAll('input,select,textarea').forEach(el => { if (el.name) form[el.name] = el.value; });
-    try { const ok = await onSave(form); if (ok !== false) closeModal(); }
-    catch (e) { toast(e.message, 'err'); }
+    try {
+      const ok = await onSave(form);
+      if (ok !== false) closeModal();
+      else {
+        saveButton.disabled = false;
+        saveButton.textContent = originalText;
+      }
+    } catch (e) {
+      toast(e.message, 'err');
+      saveButton.disabled = false;
+      saveButton.textContent = originalText;
+    }
   };
 }
 function closeModal() { $('#modal').classList.add('hidden'); }
@@ -723,12 +1055,19 @@ async function boot() {
   $('#userLabel').textContent = `${State.user.display}（${State.user.role === 'group' ? '集团' : '分子公司'}）`;
   $('#sideUser').textContent = State.user.display || State.user.username;
   $('#sideRole').textContent = roleLabel;
-  // 操作日志仅集团可见
-  const isGroup = State.user.role === 'group';
-  document.querySelectorAll('.nav-group-only').forEach(el => el.classList.toggle('hidden', !isGroup));
+  document.querySelectorAll('.nav-item').forEach(el => {
+    const permission = NAV_PERMISSION[el.dataset.view];
+    el.classList.toggle('hidden', !!permission && !hasPerm(permission));
+  });
   State.options = await api('/options');
   await refreshBadge();
-  switchView('dashboard');
+  const firstView = hasPerm('dashboard.view') ? 'dashboard' :
+    Object.keys(NAV_PERMISSION).find(view => hasPerm(NAV_PERMISSION[view]));
+  if (firstView) switchView(firstView);
+  else {
+    $('#crumb').textContent = '无可用权限';
+    $('#view').innerHTML = '<div class="empty">当前账号尚未分配任何功能权限，请联系权限管理员。</div>';
+  }
 }
 
 /* ================= Excel 导入 / 导出 ================= */
@@ -738,8 +1077,9 @@ async function downloadFile(path) {
     if (!res.ok) { toast('导出失败', 'err'); return; }
     const blob = await res.blob();
     const cd = res.headers.get('Content-Disposition') || '';
-    const m = cd.match(/filename=([^;]+)/);
-    const name = m ? m[1].trim() : 'export.xlsx';
+    const utf = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const plain = cd.match(/filename=([^;]+)/i);
+    const name = utf ? decodeURIComponent(utf[1]) : (plain ? plain[1].trim().replace(/^"|"$/g, '') : 'export.xlsx');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = name; a.click();
@@ -762,14 +1102,31 @@ async function uploadImport(path, file, after) {
   } catch (e) { toast('导入失败：' + e.message, 'err'); }
 }
 
-/* ================= 发起 变更 / 注销 申请 ================= */
+/* ================= 发起 变更 / 停机 / 销卡申请 ================= */
+function oaAdminHeader(category, item) {
+  return `<h4 class="mod-sec">OA 申请信息</h4><div class="form-grid">
+    <div class="fld"><label>申请类别 *</label><input name="app_category" value="${esc(category)}" readonly></div>
+    <div class="fld"><label>申请部门 *</label><input name="apply_dept" value="${esc(item.manage_unit || State.user.unit || '')}"></div>
+    <div class="fld"><label>申请人(经办) *</label><input name="submit_applicant" value="${esc(State.user.display || '')}"></div>
+  </div>`;
+}
+
+function validateOaAdmin(form) {
+  const missing = [
+    ['app_category', '申请类别'], ['apply_dept', '申请部门'],
+    ['submit_applicant', '申请人(经办)'], ['__reason', '申请事由'],
+  ].filter(([key]) => !(form[key] || '').trim()).map(([, label]) => label);
+  if (missing.length) { toast('提交 OA 前请填写：' + missing.join('、'), 'err'); return false; }
+  return true;
+}
+
 function applyChange(item) {
   const o = State.options;
   const sel = (name, list, cur) => `<select name="${name}">${['', ...list].map(x =>
     `<option value="${esc(x)}" ${x === (cur || '') ? 'selected' : ''}>${x || '（不修改/请选择）'}</option>`).join('')}</select>`;
   const inp = (name, cur) => `<input name="${name}" value="${esc(cur || '')}">`;
   const ta = (name, cur) => `<textarea name="${name}">${esc(cur || '')}</textarea>`;
-  const body = `<div class="muted" style="margin-bottom:10px">对 <b>${esc(item.user_name)} · ${esc(item.phone)}</b> 发起变更申请，提交后由集团审批，通过后自动更新台账。</div>
+  const body = `<div class="muted" style="margin-bottom:10px">对 <b>${esc(item.user_name)} · ${esc(item.phone)}</b> 创建变更草稿；保存后请在申请审批页复核并提交 OA。</div>
     <div class="form-grid">
     <div class="fld"><label>电话号</label>${inp('phone', item.phone)}</div>
     <div class="fld"><label>运营商</label>${sel('operator', o.rn_operator, item.operator)}</div>
@@ -778,37 +1135,71 @@ function applyChange(item) {
     <div class="fld"><label>岗位</label>${inp('position', item.position)}</div>
     <div class="fld"><label>使用人单位</label>${inp('user_unit', item.user_unit)}</div>
     <div class="fld"><label>固定套餐</label>${inp('package', item.package)}</div>
-    <div class="fld"><label>使用状态</label>${sel('status', o.rn_status.length ? o.rn_status : ['正常', '已停机', '已注销', '待核实'], item.status)}</div>
     <div class="fld"><label>绑定设备名称/型号</label>${inp('device_model', item.device_model)}</div>
     <div class="fld"><label>绑定设备编号</label>${inp('device_no', item.device_no)}</div>
     <div class="fld full"><label>业务场景</label>${ta('business_scene', item.business_scene)}</div>
     <div class="fld full"><label>访问系统</label>${ta('access_system', item.access_system)}</div>
     <div class="fld full"><label>备注</label>${ta('remark', item.remark)}</div>
-    <div class="fld full"><label>申请事由</label><textarea name="__reason" placeholder="填写变更原因，便于审批"></textarea></div>
-  </div>`;
+    <div class="fld full"><label>申请事由 *</label><textarea name="__reason" placeholder="填写变更原因，便于审批"></textarea></div>
+  </div>${oaAdminHeader('变更', item)}`;
   openModal('发起变更申请', body, async (form) => {
+    if (!validateOaAdmin(form)) return false;
+    const boundaryError = cardChangeBoundaryError(form);
+    if (boundaryError) { toast(boundaryError, 'err'); return false; }
     const reason = form.__reason; delete form.__reason;
     const r = await api('/applications', { method: 'POST', body: JSON.stringify(
       { app_type: 'change', target_card_id: item.id, payload: form, reason }) });
-    toast(r.oa_pushed ? `变更申请已提交并推送OA（${r.oa_info}）` : '已提交，但推送OA失败，可稍后重推', r.oa_pushed ? 'ok' : 'err');
-    refreshBadge(); return true;
+    toast('变更申请草稿已保存，请复核后提交 OA', 'ok');
+    refreshBadge();
+    setTimeout(() => { switchView('applications'); showApplicationBatch(r.batch_no); }, 80);
+    return true;
+  });
+}
+
+function applySuspend(item) {
+  const body = `<div>对 <b>${esc(item.user_name)} · ${esc(item.phone)}</b> 发起<b>停机保号</b>申请。</div>
+    <div class="muted" style="margin:8px 0">只有 OA 审批通过后，台账状态才会更新为“已停机”。</div>
+    <div class="fld"><label>申请事由 *</label><textarea name="__reason" placeholder="请说明停机原因"></textarea></div>
+    ${oaAdminHeader('停机保号', item)}`;
+  openModal('发起停机申请', body, async (form) => {
+    if (!validateOaAdmin(form)) return false;
+    const payload = {
+      app_category: form.app_category,
+      apply_dept: form.apply_dept,
+      submit_applicant: form.submit_applicant,
+    };
+    const r = await api('/applications', { method: 'POST', body: JSON.stringify(
+      { app_type: 'suspend', target_card_id: item.id, payload, reason: form.__reason }) });
+    toast('停机申请草稿已保存，请复核后提交 OA', 'ok');
+    refreshBadge();
+    setTimeout(() => { switchView('applications'); showApplicationBatch(r.batch_no); }, 80);
+    return true;
   });
 }
 
 function applyCancel(item) {
-  const body = `<div>确认对 <b>${esc(item.user_name)} · ${esc(item.phone)}</b> 发起<b>注销</b>申请？</div>
-    <div class="muted" style="margin:8px 0">提交后由集团审批，通过后该卡状态将置为「已注销」并写入变更记录。</div>
-    <div class="fld"><label>申请事由</label><textarea name="__reason" placeholder="如：人员离职、号码停用"></textarea></div>`;
-  openModal('发起注销申请', body, async (form) => {
+  const body = `<div>确认对 <b>${esc(item.user_name)} · ${esc(item.phone)}</b> 发起<b>销卡</b>申请？</div>
+    <div class="muted" style="margin:8px 0">只有 OA 审批通过后，台账状态才会更新为“已注销”。</div>
+    <div class="fld"><label>申请事由 *</label><textarea name="__reason" placeholder="如：人员离职、号码停用"></textarea></div>
+    ${oaAdminHeader('销号', item)}`;
+  openModal('发起销卡申请', body, async (form) => {
+    if (!validateOaAdmin(form)) return false;
+    const payload = {
+      app_category: form.app_category,
+      apply_dept: form.apply_dept,
+      submit_applicant: form.submit_applicant,
+    };
     const r = await api('/applications', { method: 'POST', body: JSON.stringify(
-      { app_type: 'cancel', target_card_id: item.id, reason: form.__reason }) });
-    toast(r.oa_pushed ? `注销申请已提交并推送OA（${r.oa_info}）` : '已提交，但推送OA失败，可稍后重推', r.oa_pushed ? 'ok' : 'err');
-    refreshBadge(); return true;
+      { app_type: 'cancel', target_card_id: item.id, payload, reason: form.__reason }) });
+    toast('销卡申请草稿已保存，请复核后提交 OA', 'ok');
+    refreshBadge();
+    setTimeout(() => { switchView('applications'); showApplicationBatch(r.batch_no); }, 80);
+    return true;
   });
 }
 
 /* ================= 申请审批 视图（审批在OA完成，本系统发起+留痕） ================= */
-const APP_TYPE = { new: '新增', change: '变更', cancel: '注销' };
+const APP_TYPE = { new: '新增', change: '变更', suspend: '停机', cancel: '销卡' };
 // 开卡申请编辑：选项与可编辑 payload 键（与后端 APP_PAYLOAD_KEYS 对齐）
 const APP_CATEGORY = ['新增', '变更', '停机保号', '恢复使用', '销号'];
 const ACCESS_CATEGORY = ['客户服务类', '生产运营类', '客户服务类+生产运营类', '不访问内网系统'];
@@ -823,19 +1214,21 @@ function appStatusTag(s) { const m = APP_STATUS[s] || [s, 'gray']; return `<span
 
 function renderApplications() {
   const st = State.app;
+  const canManage = hasPerm('applications.manage');
   $('#view').innerHTML = `
     <div class="page-head">
-      <div><h1>开卡申请</h1><p>先核对申请人资料，再一次性合并提交 OA；点击申请可补齐管理员信息。</p></div>
-      <div class="page-actions"><button class="btn-ghost" id="apOpenPublic">打开公开申请页</button><button class="btn-primary" id="apSubmitSel" disabled>批量提交OA（0）</button></div>
+      <div><h1>实名卡申请审批</h1><p>新增、变更、停机和销卡均经 OA 审批；批量新增可先导入模板，再补齐管理员信息。</p></div>
+      <div class="page-actions">${canManage ? '<button class="btn-ghost" id="apTpl">下载批量模板</button><button class="btn-ghost" id="apImport">批量新增申请</button>' : ''}<button class="btn-ghost" id="apOpenPublic">打开个人申请页</button>${canManage ? '<button class="btn-primary" id="apSubmitSel" disabled>批量提交OA（0）</button>' : ''}</div>
     </div>
     <div class="banner" id="apDraftBanner"></div>
+    <div id="apBatchWorkspace"></div>
     <div id="apWorkspace"></div>
     <div class="toolbar">
       <input class="search" id="apQ" placeholder="搜索 申请单号/申请人" value="${esc(st.q)}">
       <select id="apStatus">${optSelect(['draft', 'pending_oa', 'approved', 'rejected', 'revoked'].map(k => k), st.status, '全部状态')}</select>
-      <select id="apType">${optSelect(['new', 'change', 'cancel'], st.app_type, '全部类型')}</select>
+      <select id="apType">${optSelect(['new', 'change', 'suspend', 'cancel'], st.app_type, '全部类型')}</select>
       <div class="spacer"></div>
-      <span class="muted">开卡申请由 <b>开卡人自助页</b> 提交；负责人勾选后合并送 OA</span>
+      <span class="muted">多人批次先保存草稿，复核影响范围后再整批提交 OA</span>
     </div>
     <div class="application-history-label"><span>全部申请记录</span><span>可按状态或申请单号检索</span></div>
     <div class="table-wrap" id="apTable"><div class="empty">加载中…</div></div>
@@ -847,14 +1240,21 @@ function renderApplications() {
   $('#apQ').addEventListener('input', debounce(e => { st.q = e.target.value.trim(); reload(); }, 400));
   $('#apStatus').addEventListener('change', e => { st.status = e.target.value; reload(); });
   $('#apType').addEventListener('change', e => { st.app_type = e.target.value; reload(); });
-  $('#apSubmitSel').addEventListener('click', submitSelectedApps);
+  if (canManage) $('#apSubmitSel').addEventListener('click', submitSelectedApps);
   $('#apOpenPublic').addEventListener('click', () => window.open('/apply', '_blank'));
+  if (canManage) $('#apTpl').addEventListener('click', () => downloadFile('/applications/new-template'));
+  if (canManage) $('#apImport').addEventListener('click', importNewApplicationsModal);
   loadApplications();
-  renderApplicationWorkspace();
+  renderBatchApplicationWorkspace();
+  if (canManage) renderApplicationWorkspace();
 }
 
 function appDraftComplete(p) {
-  return !!(p.operator && p.package && p.access_category && p.access_system);
+  const required = ['user_name', 'id_card', 'user_unit', 'business_scene', 'continuity',
+    'is_unit_device', 'app_category', 'apply_dept', 'submit_applicant',
+    'access_category', 'access_system', 'operator', 'package'];
+  return required.every(k => !!String(p[k] || '').trim()) &&
+    (p.is_unit_device !== '是' || !!String(p.device_model || '').trim());
 }
 
 async function renderApplicationWorkspace() {
@@ -863,19 +1263,23 @@ async function renderApplicationWorkspace() {
   try {
     const d = await api('/applications?status=draft&page=1&size=100');
     const isGroup = State.user.role === 'group';
-    const items = d.items.filter(a => isGroup || a.apply_unit === State.user.unit);
+    const items = d.items.filter(a => a.app_type === 'new' &&
+      (isGroup || a.apply_unit === State.user.unit));
     if (!items.length) { box.innerHTML = ''; return; }
     const cards = items.map(a => {
       const p = a.payload || {}, ready = appDraftComplete(p);
       const device = p.is_unit_device === '是' ? `单位配发${p.device_model ? ' · ' + p.device_model : ''}` : (p.is_unit_device === '否' ? '非单位配发' : '未填写');
       const missing = [];
+      if (!p.id_card || !p.user_unit || !p.business_scene || !p.continuity || !p.is_unit_device) missing.push('个人必填项');
+      if (p.is_unit_device === '是' && !p.device_model) missing.push('设备型号');
+      if (!p.app_category || !p.apply_dept || !p.submit_applicant) missing.push('申请头信息');
       if (!p.operator) missing.push('运营商');
       if (!p.package) missing.push('套餐');
       if (!p.access_category || !p.access_system) missing.push('访问系统');
       return `<div class="apply-person">
         <div class="apply-person-top"><input type="checkbox" class="ap-chk" data-id="${a.id}" ${State.app.selected.has(a.id) ? 'checked' : ''}>
           <span class="apply-person-name">${esc(p.user_name || a.applicant_display || '')}</span>
-          ${a.source === 'public' ? '<span class="tag blue">自助申请</span>' : ''}
+          ${a.source === 'public' ? '<span class="tag blue">个人申请</span>' : (a.source === 'batch_import' ? '<span class="tag blue">批量导入</span>' : '<span class="tag blue">负责人新增</span>')}
           ${ready ? '<span class="tag ok">信息完整</span>' : '<span class="tag warn">信息待补</span>'}
           <button class="btn-link apply-person-edit" data-app-edit="${a.id}">${ready ? '核对资料' : '补充资料'}</button>
         </div>
@@ -902,18 +1306,145 @@ async function renderApplicationWorkspace() {
   } catch (e) { box.innerHTML = ''; }
 }
 
+async function renderBatchApplicationWorkspace() {
+  const box = $('#apBatchWorkspace');
+  if (!box) return;
+  try {
+    const d = await api('/application-batches');
+    const active = d.items.filter(batch => ['draft', 'submitted', 'pending_oa'].includes(batch.status));
+    if (!active.length) {
+      box.innerHTML = '';
+      return;
+    }
+    const cards = active.map(batch => {
+      const names = batch.members.slice(0, 6).map(member =>
+        `<span>${esc(member.user_name || '未命名')} · ${esc(member.phone || '无号码')}</span>`).join('');
+      return `<div class="batch-work-card">
+        <div class="batch-work-head">
+          <div><b>${esc(batch.batch_no)}</b>
+            <span class="tag blue">${esc(APP_TYPE[batch.app_type] || batch.app_type)}</span>
+            ${appStatusTag(batch.status)}</div>
+          <span>${esc(batch.apply_unit || '')} · <b>${batch.count}</b>人</span>
+        </div>
+        <div class="batch-work-members">${names}${batch.count > 6 ? `<span>另 ${batch.count - 6} 人…</span>` : ''}</div>
+        <div class="batch-work-foot">
+          <span class="muted">事由：${esc(batch.reason || '—')}${batch.oa_no ? ` · OA ${esc(batch.oa_no)}` : ''}</span>
+          <button class="btn-ghost btn-sm" data-batch-view="${esc(batch.batch_no)}">${batch.status === 'draft' || batch.status === 'submitted' ? '复核并提交' : '查看进度'}</button>
+        </div>
+      </div>`;
+    }).join('');
+    box.innerHTML = `<div class="batch-workspace">
+      <div class="batch-workspace-title"><div><b>多人申请批次</b><span>按批次复核、提交和跟踪 OA</span></div>
+        <span>${active.length} 个进行中批次</span></div>
+      <div class="batch-work-list">${cards}</div></div>`;
+    box.querySelectorAll('[data-batch-view]').forEach(button =>
+      button.addEventListener('click', () => showApplicationBatch(button.dataset.batchView)));
+  } catch (e) {
+    box.innerHTML = '';
+  }
+}
+
+async function showApplicationBatch(batchNo) {
+  if (!batchNo) return;
+  try {
+    const batch = await api('/application-batches/' + encodeURIComponent(batchNo));
+    const canManage = hasPerm('applications.manage');
+    const rows = batch.members.map((member, index) => {
+      const changes = member.changes.length
+        ? member.changes.map(change =>
+          `<div><b>${esc(change.label)}</b>：<span class="diff-old">${esc(change.before || '（空）')}</span> → <span class="diff-new">${esc(change.after || '（空）')}</span></div>`).join('')
+        : (batch.app_type === 'change' ? '<span class="muted">无有效字段变化</span>' :
+          `<span>${batch.app_type === 'suspend' ? '停机保号' : '销卡'}</span>`);
+      return `<tr><td>${index + 1}</td><td><b>${esc(member.phone || '（无号码）')}</b></td>
+        <td>${esc(member.user_name || '')}</td><td>${esc(member.user_unit || '')}</td>
+        <td>${statusTag(member.status)}</td><td class="batch-change-list">${changes}</td></tr>`;
+    }).join('');
+    const actionable = canManage && ['draft', 'submitted'].includes(batch.status);
+    const revokable = canManage && ['draft', 'submitted', 'pending_oa'].includes(batch.status);
+    const body = `
+      <div class="batch-preview-summary">
+        <div><span>申请类型</span><b>${esc(APP_TYPE[batch.app_type] || batch.app_type)}</b></div>
+        <div><span>申请单位</span><b>${esc(batch.apply_unit || '')}</b></div>
+        <div><span>申请人数</span><b>${batch.count} 人</b></div>
+        <div><span>当前状态</span><b>${appStatusTag(batch.status)}</b></div>
+      </div>
+      <div class="card batch-impact-note"><b>提交影响</b><span>OA 审批通过后，以下 ${batch.count} 个号码将逐卡执行${esc(APP_TYPE[batch.app_type] || '')}操作；提交前请确认人员和字段变化。</span></div>
+      <div class="kv" style="margin:12px 0">
+        <div class="k">批次号</div><div><b>${esc(batch.batch_no)}</b></div>
+        <div class="k">申请事由</div><div>${esc(batch.reason || '—')}</div>
+        <div class="k">OA流程单号</div><div>${batch.oa_no ? `<b>${esc(batch.oa_no)}</b>` : '<span class="muted">尚未提交</span>'}</div>
+      </div>
+      <div class="table-wrap batch-detail-table"><table>
+        <thead><tr><th>#</th><th>号码</th><th>使用人</th><th>使用人单位</th><th>当前状态</th><th>${batch.app_type === 'change' ? '变更影响' : '申请内容'}</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+      <div class="batch-detail-actions">
+        ${revokable ? `<button class="btn-ghost danger-outline" id="batchRevoke">整批撤销</button>` : ''}
+        ${actionable ? '<button class="btn-primary" id="batchSubmit">确认并提交 OA</button>' : ''}
+      </div>`;
+    openModal(`多人申请批次 · ${batch.batch_no}`, body, null, true);
+    const submit = $('#batchSubmit');
+    if (submit) submit.addEventListener('click', () => submitApplicationBatch(batch.batch_no, submit));
+    const revoke = $('#batchRevoke');
+    if (revoke) revoke.addEventListener('click', () => revokeApplicationBatch(batch.batch_no, batch.count));
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+async function submitApplicationBatch(batchNo, button) {
+  if (!confirm('确认人员、申请事由和变更影响均无误，并将该多人批次提交至 OA？')) return;
+  if (button) {
+    button.disabled = true;
+    button.textContent = '正在提交 OA…';
+  }
+  try {
+    const result = await api(`/application-batches/${encodeURIComponent(batchNo)}/submit`, { method: 'POST' });
+    closeModal();
+    toast(`已将 ${result.count} 人批次提交 OA（${result.oa_no}）`, 'ok');
+    refreshBadge();
+    loadApplications();
+    renderBatchApplicationWorkspace();
+  } catch (e) {
+    toast(e.message, 'err');
+    if (button) {
+      button.disabled = false;
+      button.textContent = '重试提交 OA';
+    }
+  }
+}
+
+async function revokeApplicationBatch(batchNo, count) {
+  if (!confirm(`确认整批撤销 ${count} 人申请？${count > 1 ? '该操作会撤销同一批次内所有人员。' : ''}`)) return;
+  try {
+    const result = await api(`/application-batches/${encodeURIComponent(batchNo)}/revoke`, { method: 'POST' });
+    closeModal();
+    toast(`已整批撤销 ${result.count} 人申请`, 'ok');
+    refreshBadge();
+    loadApplications();
+    renderBatchApplicationWorkspace();
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
 async function loadApplications() {
   const st = State.app, isGroup = State.user.role === 'group';
+  const canManage = hasPerm('applications.manage');
   const qs = new URLSearchParams({ q: st.q, status: st.status, app_type: st.app_type, page: st.page, size: st.size });
   const d = await api('/applications?' + qs.toString());
   // 待提交提醒条（本页/本单位有多少张开卡申请待送审）
   updateDraftBanner();
   if (!d.items.length) { $('#apTable').innerHTML = '<div class="empty">暂无申请单</div>'; $('#apPager').innerHTML = ''; syncApSel(); return; }
-  const canSubmit = a => a.status === 'draft' && (isGroup || a.apply_unit === State.user.unit);
-  const editable = a => a.status === 'draft' && (isGroup || a.apply_unit === State.user.unit);
+  const canSubmit = a => canManage && a.app_type === 'new' && a.status === 'draft' &&
+    (isGroup || a.apply_unit === State.user.unit);
+  const editable = a => canManage && a.app_type === 'new' && a.status === 'draft' &&
+    (isGroup || a.apply_unit === State.user.unit);
   const rows = d.items.map(a => `<tr>
     <td class="chk-col">${canSubmit(a) ? `<input type="checkbox" class="ap-chk" data-id="${a.id}" ${State.app.selected.has(a.id) ? 'checked' : ''}>` : ''}</td>
-    <td><a class="btn-link" data-act="${editable(a) ? 'edit' : 'view'}" data-id="${a.id}" title="${editable(a) ? '点击核对/修改' : '查看详情'}"><b>${esc(a.app_no)}</b></a>${a.source === 'public' ? ' <span class="tag blue" style="font-size:11px">自助</span>' : ''}</td>
+    <td><a class="btn-link" data-act="${editable(a) ? 'edit' : 'view'}" data-id="${a.id}" title="${editable(a) ? '点击核对/修改' : '查看详情'}"><b>${esc(a.app_no)}</b></a>
+      ${a.batch_no ? ` <span class="tag blue" style="font-size:11px" title="${esc(a.batch_no)}">多人批次</span>` :
+        (a.source === 'public' ? ' <span class="tag blue" style="font-size:11px">个人</span>' :
+          (a.source === 'batch_import' ? ' <span class="tag blue" style="font-size:11px">批量导入</span>' : ''))}</td>
     <td>${esc(APP_TYPE[a.app_type] || a.app_type)}</td>
     <td>${appStatusTag(a.status)}</td>
     <td>${a.oa_no ? `<b>${esc(a.oa_no)}</b>` : '<span class="muted">—</span>'}</td>
@@ -921,11 +1452,13 @@ async function loadApplications() {
     <td>${esc(a.applicant_display || '')}</td>
     <td>${esc((a.created_at || '').slice(0, 16))}</td>
     <td>
-      ${editable(a) ? `<button class="btn-link" data-act="edit" data-id="${a.id}">编辑</button>`
-                    : `<button class="btn-link" data-act="view" data-id="${a.id}">查看</button>`}
-      ${a.status === 'submitted' ? `<button class="btn-link" data-act="push" data-id="${a.id}">重推OA</button>` : ''}
-      ${isGroup && (a.status === 'pending_oa' || a.status === 'submitted') ? `<button class="btn-link" data-act="reg" data-id="${a.id}">登记OA结果</button>` : ''}
-      ${(a.status === 'draft' || a.status === 'submitted' || a.status === 'pending_oa') && (a.apply_unit === State.user.unit || isGroup) ? `<button class="btn-link danger" data-act="revoke" data-id="${a.id}">撤销</button>` : ''}
+      ${a.source === 'batch_manager'
+        ? `<button class="btn-link" data-act="batch" data-batch="${esc(a.batch_no || '')}">查看批次</button>`
+        : (editable(a) ? `<button class="btn-link" data-act="edit" data-id="${a.id}">编辑</button>`
+                       : `<button class="btn-link" data-act="view" data-id="${a.id}">查看</button>`)}
+      ${canManage && a.status === 'submitted' && a.source !== 'batch_manager' ? `<button class="btn-link" data-act="push" data-id="${a.id}">重推OA</button>` : ''}
+      ${canManage && isGroup && (a.status === 'pending_oa' || a.status === 'submitted') ? `<button class="btn-link" data-act="reg" data-id="${a.id}">登记OA结果</button>` : ''}
+      ${canManage && a.source !== 'batch_manager' && (a.status === 'draft' || a.status === 'submitted' || a.status === 'pending_oa') && (a.apply_unit === State.user.unit || isGroup) ? `<button class="btn-link danger" data-act="revoke" data-id="${a.id}">撤销</button>` : ''}
     </td></tr>`).join('');
   $('#apTable').innerHTML = `<table>
     <thead><tr><th class="chk-col"></th><th>申请单号</th><th>类型</th><th>状态</th><th>OA流程单号</th><th>申请单位</th><th>申请人/使用人</th><th>提交时间</th><th>操作</th></tr></thead>
@@ -935,6 +1468,7 @@ async function loadApplications() {
     const id = +b.dataset.id, act = b.dataset.act;
     if (act === 'view') showApplicationDetail(id);
     else if (act === 'edit') editApplicationModal(id);
+    else if (act === 'batch') showApplicationBatch(b.dataset.batch);
     else if (act === 'push') pushToOA(id);
     else if (act === 'reg') registerOAResult(d.items.find(x => x.id === id));
     else if (act === 'revoke') revokeApplication(id);
@@ -979,7 +1513,7 @@ async function updateDraftBanner() {
   try {
     const s = await api('/applications/stats');
     const bits = [];
-    if (s.drafts) bits.push(`<b>${s.drafts}</b> 张开卡申请待提交OA（勾选后点「批量提交OA」）`);
+    if (s.drafts) bits.push(`<b>${s.drafts}</b> 条申请待复核并提交 OA`);
     if (s.pending_open) bits.push(`<b>${s.pending_open}</b> 张卡待补号码（<a href="#" id="apGoPending">去补号</a>）`);
     if (!bits.length) { el.innerHTML = ''; el.className = 'banner'; return; }
     el.className = 'banner warn';
@@ -992,7 +1526,8 @@ async function updateDraftBanner() {
 async function pushToOA(id) {
   try {
     const r = await api(`/applications/${id}/push-oa`, { method: 'POST' });
-    toast('已推送OA，流程单号 ' + r.oa_no, 'ok'); loadApplications();
+    toast(`${r.count > 1 ? `多人批次 ${r.count} 人已` : '已'}推送OA，流程单号 ${r.oa_no}`, 'ok');
+    loadApplications();
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -1034,13 +1569,15 @@ async function showApplicationDetail(id) {
       .map(([f, lb]) => `<div class="k">${lb}</div><div><span class="diff-old">${esc(t ? t[f] : '')}</span> → <span class="diff-new">${esc(p[f])}</span></div>`).join('');
     content = `<h3 style="margin:6px 0">变更内容（原值 → 新值）</h3><div class="kv">${rows || '<div class="muted">无字段变化</div>'}</div>`;
   } else {
-    content = `<h3 style="margin:6px 0">注销目标</h3><div class="kv">
+    const actionName = a.app_type === 'suspend' ? '停机目标' : '销卡目标';
+    content = `<h3 style="margin:6px 0">${actionName}</h3><div class="kv">
       <div class="k">电话号</div><div>${esc(t ? t.phone : '')}</div>
       <div class="k">使用人</div><div>${esc(t ? t.user_name : '')}</div>
       <div class="k">当前状态</div><div>${t ? statusTag(t.status) : ''}</div></div>`;
   }
   const body = `<div class="kv" style="margin-bottom:12px">
       <div class="k">申请单号</div><div><b>${esc(a.app_no)}</b></div>
+      ${a.batch_no ? `<div class="k">多人批次</div><div><b>${esc(a.batch_no)}</b></div>` : ''}
       <div class="k">类型 / 状态</div><div>${esc(APP_TYPE[a.app_type])}　${appStatusTag(a.status)}</div>
       <div class="k">申请单位 / 人</div><div>${esc(a.apply_unit || '')} · ${esc(a.applicant_display || '')}</div>
       <div class="k">申请事由</div><div>${esc(a.reason || '—')}</div>
@@ -1069,13 +1606,13 @@ async function editApplicationModal(id) {
     <h4 class="mod-sec">申请人信息（开卡人自助填写）</h4>
     <div class="form-grid">
       <div class="fld"><label>使用人 *</label>${inp('user_name', p.user_name)}</div>
-      <div class="fld"><label>身份证号</label>${inp('id_card', p.id_card)}</div>
-      <div class="fld"><label>现单位/部门</label>${inp('user_unit', p.user_unit)}</div>
+      <div class="fld"><label>身份证号 *</label>${inp('id_card', p.id_card)}</div>
+      <div class="fld"><label>现单位/部门 *</label>${inp('user_unit', p.user_unit)}</div>
       <div class="fld"><label>职务</label>${inp('position', p.position)}</div>
-      <div class="fld"><label>业务场景</label>${inp('business_scene', p.business_scene)}</div>
-      <div class="fld"><label>通信连续性要求</label>${sel('continuity', CONTINUITY, p.continuity)}</div>
-      <div class="fld"><label>是否单位配发设备</label>${sel('is_unit_device', ['是', '否'], p.is_unit_device)}</div>
-      <div class="fld"><label>绑定设备型号</label>${inp('device_model', p.device_model)}</div>
+      <div class="fld"><label>业务场景 *</label>${inp('business_scene', p.business_scene)}</div>
+      <div class="fld"><label>通信连续性要求 *</label>${sel('continuity', CONTINUITY, p.continuity)}</div>
+      <div class="fld"><label>是否单位配发设备 *</label>${sel('is_unit_device', ['是', '否'], p.is_unit_device)}</div>
+      <div class="fld"><label>绑定设备型号（单位配发时必填）</label>${inp('device_model', p.device_model)}</div>
       <div class="fld"><label>绑定设备编号</label>${inp('device_no', p.device_no)}</div>
       <div class="fld"><label>绑定设备地点</label>${inp('device_location', p.device_location)}</div>
       <div class="fld"><label>联系电话</label>${inp('__contact_phone', a.contact_phone)}</div>
@@ -1083,16 +1620,30 @@ async function editApplicationModal(id) {
     </div>
     <h4 class="mod-sec">管理员补充信息（OA 申请单头部）</h4>
     <div class="form-grid">
-      <div class="fld"><label>申请类别</label>${sel('app_category', APP_CATEGORY, p.app_category || '新增')}</div>
-      <div class="fld"><label>申请部门</label>${inp('apply_dept', p.apply_dept)}</div>
-      <div class="fld"><label>申请人(经办)</label>${inp('submit_applicant', p.submit_applicant || State.user.display)}</div>
-      <div class="fld"><label>访问系统类别</label>${sel('access_category', ACCESS_CATEGORY, p.access_category)}</div>
-      <div class="fld"><label>访问系统(具体)</label>${inp('access_system', p.access_system)}</div>
-      <div class="fld"><label>运营商</label>${sel('operator', o.rn_operator || [], p.operator)}</div>
-      <div class="fld"><label>资费套餐</label>${inp('package', p.package)}</div>
+      <div class="fld"><label>申请类别 *</label><input name="app_category" value="新增" readonly></div>
+      <div class="fld"><label>申请部门 *</label>${inp('apply_dept', p.apply_dept || a.apply_unit)}</div>
+      <div class="fld"><label>申请人(经办) *</label>${inp('submit_applicant', p.submit_applicant || State.user.display)}</div>
+      <div class="fld"><label>访问系统类别 *</label>${sel('access_category', ACCESS_CATEGORY, p.access_category)}</div>
+      <div class="fld"><label>访问系统(具体) *</label>${inp('access_system', p.access_system)}</div>
+      <div class="fld"><label>运营商 *</label>${sel('operator', o.rn_operator || [], p.operator)}</div>
+      <div class="fld"><label>资费套餐 *</label>${inp('package', p.package)}</div>
     </div>`;
   openModal('编辑开卡申请 · ' + a.app_no, body, async (form) => {
-    if (!form.user_name || !form.user_name.trim()) { toast('使用人姓名必填', 'err'); return false; }
+    const required = [
+      ['user_name', '使用人'], ['id_card', '身份证号'], ['user_unit', '现单位/部门'],
+      ['business_scene', '业务场景'], ['continuity', '通信连续性要求'],
+      ['is_unit_device', '是否单位配发设备'], ['app_category', '申请类别'],
+      ['apply_dept', '申请部门'], ['submit_applicant', '申请人(经办)'],
+      ['access_category', '访问系统类别'], ['access_system', '访问系统'],
+      ['operator', '运营商'], ['package', '资费套餐'],
+    ];
+    const missing = required.filter(([key]) => !(form[key] || '').trim()).map(([, label]) => label);
+    if (missing.length) { toast('请补齐：' + missing.join('、'), 'err'); return false; }
+    const boundaryError = applicantBoundaryError(form);
+    if (boundaryError) { toast(boundaryError, 'err'); return false; }
+    if (form.is_unit_device === '是' && !(form.device_model || '').trim()) {
+      toast('单位配发设备时，绑定设备型号必填', 'err'); return false;
+    }
     const payload = {};
     APP_PAYLOAD_KEYS.forEach(k => { if (k in form) payload[k] = form[k]; });
     await api('/applications/' + id, { method: 'PUT', body: JSON.stringify(
@@ -1113,13 +1664,17 @@ async function editApplicationModal(id) {
 
 async function revokeApplication(id) {
   if (!confirm('确认撤销该申请？')) return;
-  try { await api(`/applications/${id}/revoke`, { method: 'POST' }); toast('已撤销', 'ok'); refreshBadge(); loadApplications(); }
+  try {
+    const result = await api(`/applications/${id}/revoke`, { method: 'POST' });
+    toast(result.count > 1 ? `已整批撤销 ${result.count} 人申请` : '已撤销', 'ok');
+    refreshBadge(); loadApplications();
+  }
   catch (e) { toast(e.message, 'err'); }
 }
 
 /* ================= 账单 视图（分析 / 明细 / 账户账单 / 导入） ================= */
 async function renderBills() {
-  const isGroup = State.user.role === 'group', st = State.bill;
+  const canManage = hasPerm('bills.manage'), st = State.bill;
   const pd = await api('/bills/periods');
   State.bill._periods = pd.periods || [];
   State.bill._aperiods = pd.account_periods || [];
@@ -1130,13 +1685,13 @@ async function renderBills() {
     <div class="toolbar">
       ${tabs.map(([k, cn]) => `<button class="btn-ghost bl-tab ${st.tab === k ? 'tab-on' : ''}" data-tab="${k}">${cn}</button>`).join('')}
       <div class="spacer"></div>
-      ${isGroup ? '<button class="btn-primary" id="blImport">⇪ 导入账单</button>' : ''}
+      ${canManage ? '<button class="btn-primary" id="blImport">⇪ 导入账单</button>' : ''}
     </div>
     <div id="blBody"><div class="empty">加载中…</div></div>`;
   document.querySelectorAll('.bl-tab').forEach(b => b.addEventListener('click', () => {
     st.tab = b.dataset.tab; renderBills();
   }));
-  if (isGroup) $('#blImport').addEventListener('click', importBillsModal);
+  if (canManage) $('#blImport').addEventListener('click', importBillsModal);
   if (st.tab === 'stats') loadBills();
   else if (st.tab === 'detail') loadBillDetail();
   else loadAccountBills();
@@ -1314,400 +1869,186 @@ async function uploadBill(file, dryRun) {
   return data;
 }
 
-/* ================= 合同费用台账（专线&通讯卡，仅集团） ================= */
-/* 付款类型：报销与核销已统一命名为「核销」；核销批次的付款条件文本仍用「报销」措辞（与财务系统格式一致） */
-const CT_TYPES = ['核销', '支付', '预付'];
-const CT_VERBS = { 核销: ['报销', '核销'], 支付: ['支付', '支付'], 预付: ['预付', '预付'] };
-const fmtAmt = v => { const s = Number(v).toFixed(2); return s.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1'); };
-const money2 = v => v == null ? '-' : Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const pct = v => v == null ? '-' : (v * 100).toFixed(1) + '%';
+/* ================= 用户权限管理 ================= */
+const USER_ROLE = { group: '集团管理员', branch: '分公司负责人' };
 
-function copyText(text) {
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(text).then(() => toast('已复制', 'ok'), () => copyFallback(text));
-  } else copyFallback(text);
-}
-function copyFallback(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text; ta.style.cssText = 'position:fixed;opacity:0';
-  document.body.appendChild(ta); ta.select();
-  try { document.execCommand('copy'); toast('已复制', 'ok'); } catch { toast('复制失败，请手动选择文本', 'err'); }
-  ta.remove();
-}
-
-async function renderContracts() {
-  const st = State.contract;
-  $('#view').innerHTML = '<div class="empty">加载中…</div>';
-  const d = await api('/contracts?' + new URLSearchParams({ q: st.q, operator: st.operator }));
-  State.contract._d = d;
-  const s = d.summary;
-  const progCell = c => {
-    const p = c.amount ? (c.written_off || 0) / c.amount : null;
-    if (p == null) return '<span class="muted">-</span>';
-    const w = Math.min(100, p * 100).toFixed(1);
-    return `<div class="prog"><div class="prog-fill ${p > 1 ? 'over' : ''}" style="width:${w}%"></div></div>${pct(p)}`;
-  };
-  const rows = d.items.map(c => `<tr>
-    <td>${esc(c.project_no || '')}</td>
-    <td><b>${esc(c.contract_key || '')}</b></td>
-    <td>${esc(c.operator || '')}</td>
-    <td title="${esc(c.project_name)}">${esc((c.project_name || '').slice(0, 24))}</td>
-    <td class="num-cell">${money2(c.amount)}</td>
-    <td class="num-cell">${money2(c.paid_amount)}</td>
-    <td class="num-cell" style="color:${(c.amount || 0) - (c.paid_amount || 0) < 0 ? 'var(--danger)' : 'inherit'}">${money2((c.amount || 0) - (c.paid_amount || 0))}</td>
-    <td class="num-cell">${money2(c.written_off)}</td>
-    <td class="num-cell">${money2(c.unwritten)}</td>
-    <td>${progCell(c)}</td>
-    <td>${c.txn_count || 0}${c.pending_txns ? ` <span class="tag warn" title="有未入账的登记批次">待入账${c.pending_txns}</span>` : ''}</td>
-    <td>
-      <button class="btn-link" data-act="txn" data-id="${c.id}">登记</button>
-      <button class="btn-link" data-act="view" data-id="${c.id}">详情</button>
-      <button class="btn-link" data-act="edit" data-id="${c.id}">编辑</button>
-      <button class="btn-link danger" data-act="del" data-id="${c.id}">删除</button>
-    </td></tr>`).join('');
-  $('#view').innerHTML = `
-    <div class="kpi-row">
-      <div class="kpi accent"><div class="k-label">在管合同</div><div class="k-val">${num(s.cnt)}</div><div class="k-sub">专线 · 数据卡 · 互联网</div></div>
-      <div class="kpi"><div class="k-label">合同总金额</div><div class="k-val">${num(Math.round(s.amount_sum))}</div><div class="k-sub">元</div></div>
-      <div class="kpi"><div class="k-label">已付款合计</div><div class="k-val">${num(Math.round(s.paid_sum))}</div><div class="k-sub">元</div></div>
-      <div class="kpi warn"><div class="k-label">合同剩余金额</div><div class="k-val">${num(Math.round(s.remain_sum))}</div><div class="k-sub">元 · 已付未核销 ${num(Math.round(s.unwritten_sum))} 元</div></div>
-    </div>
-    <div class="card"><h3>各运营商 · 合同金额（元）</h3>${barList(d.by_operator)}</div>
-    <div class="toolbar">
-      <input class="search" id="ctQ" placeholder="搜索 项目编号/所属合同/合同名称/项目名称" value="${esc(st.q)}">
-      <select id="ctOperator">${optSelect(d.operators, st.operator, '全部运营商')}</select>
-      <div class="spacer"></div>
-      <details class="action-menu"><summary>更多操作</summary><div class="action-menu-pop"><button id="ctDocImport">导入付款说明</button><button id="ctImport">导入合同明细</button><button id="ctExport">导出 Excel</button></div></details>
-      <button class="btn-primary" id="ctAdd">+ 新增合同</button>
-    </div>
-    <div class="table-wrap">${d.items.length ? `<table>
-      <thead><tr><th>项目编号</th><th>所属合同</th><th>运营商</th><th>项目名称</th><th>合同金额</th>
-      <th>已付款</th><th>合同剩余</th><th>已核销</th><th>已付未核销</th><th>核销进度</th><th>登记</th><th>操作</th></tr></thead>
-      <tbody>${rows}</tbody></table>` : '<div class="empty">暂无合同，请点击「导入合同明细」或「新增合同」</div>'}</div>`;
-  $('#ctQ').addEventListener('input', debounce(e => { st.q = e.target.value.trim(); renderContracts(); }, 400));
-  $('#ctOperator').addEventListener('change', e => { st.operator = e.target.value; renderContracts(); });
-  $('#ctDocImport').addEventListener('click', importPaymentDocModal);
-  $('#ctImport').addEventListener('click', importContractsModal);
-  $('#ctExport').addEventListener('click', () => downloadFile('/contracts/export'));
-  $('#ctAdd').addEventListener('click', () => editContract(null));
-  $('#view').querySelectorAll('button[data-act]').forEach(b => b.addEventListener('click', () => {
-    const id = +b.dataset.id, item = d.items.find(x => x.id === id), act = b.dataset.act;
-    if (act === 'txn') txnModal(item);
-    else if (act === 'view') showContractDetail(id);
-    else if (act === 'edit') editContract(item);
-    else if (act === 'del') delContract(item);
-  }));
-}
-
-const CT_LABELS = { project_no: '项目编号', contract_key: '所属合同 *', operator: '运营商',
-  contract_name: '合同名称', project_name: '项目名称', contract_no: '合同编号(OA)',
-  amount: '合同金额(元)', start_period: '起始账期(YYYYMM)', end_period: '截止账期(YYYYMM)',
-  reimburse_period: '报销账期(YYYYMM)', prepay_period: '预付账期(YYYYMM)',
-  paid_amount: '已付款金额(元)', written_off: '已核销金额(元)' };
-
-function editContract(item) {
-  const v = item || {};
-  const flds = Object.entries(CT_LABELS).map(([f, lb]) => {
-    if (f === 'operator') return `<div class="fld"><label>${lb}</label><select name="operator">${['', '移动', '联通', '电信', '北控数科', '北控大数据'].map(x =>
-      `<option value="${x}" ${x === (v.operator || '') ? 'selected' : ''}>${x || '（请选择/可在导入后自动带出）'}</option>`).join('')}</select></div>`;
-    const full = (f === 'contract_name' || f === 'project_name') ? ' full' : '';
-    return `<div class="fld${full}"><label>${lb}</label><input name="${f}" value="${esc(v[f] == null ? '' : v[f])}"></div>`;
-  }).join('');
-  const body = `<div class="form-grid">${flds}
-    <div class="fld full"><label>备注</label><textarea name="remark">${esc(v.remark || '')}</textarea></div></div>
-    <div class="muted" style="margin-top:8px;font-size:12px">「已付款 / 已核销」为累计数：登记核销/付款批次并入账时会自动增减，此处仅用于初始值或人工校正。「已付款-未核销」不需填写，始终按 已付款 − 已核销 自动计算。</div>`;
-  openModal(item ? '编辑合同 · ' + (item.contract_key || '') : '新增合同', body, async (form) => {
-    if (!form.contract_key) { toast('「所属合同」为必填', 'err'); return false; }
-    ['amount', 'paid_amount', 'written_off'].forEach(f => { form[f] = form[f] === '' ? null : Number(form[f]); });
-    if (item) await api('/contracts/' + item.id, { method: 'PUT', body: JSON.stringify(form) });
-    else await api('/contracts', { method: 'POST', body: JSON.stringify(form) });
-    toast('保存成功', 'ok'); renderContracts(); return true;
-  });
-}
-
-async function delContract(item) {
-  if (!confirm(`确认删除合同 ${item.contract_key}（${item.project_name || ''}）？\n其下的报销登记记录将一并删除，操作会留痕。`)) return;
-  await api('/contracts/' + item.id, { method: 'DELETE' });
-  toast('已删除', 'ok'); renderContracts();
-}
-
-function ctTxnTag(t) {
-  const m = { 核销: 'blue', 支付: 'ok', 预付: 'warn' };
-  return `<span class="tag ${m[t.txn_type] || 'gray'}">${esc(t.txn_type)}</span>`;
-}
-
-async function showContractDetail(id) {
-  const d = await api('/contracts/' + id);
-  const c = d.contract;
-  const kv = [['项目编号', c.project_no], ['所属合同', c.contract_key], ['运营商', c.operator],
-    ['合同名称', c.contract_name], ['项目名称', c.project_name], ['合同编号', c.contract_no],
-    ['合同金额', money2(c.amount) + ' 元'], ['起止账期', `${c.start_period || '-'} ~ ${c.end_period || '-'}`],
-    ['报销/预付账期', `${c.reimburse_period || '-'} / ${c.prepay_period || '-'}`],
-    ['已付款金额', money2(c.paid_amount) + ' 元'], ['合同剩余金额', money2((c.amount || 0) - (c.paid_amount || 0)) + ' 元'],
-    ['已核销金额', money2(c.written_off) + ' 元'], ['已付款-未核销', money2(c.unwritten) + ' 元'],
-    ['备注', c.remark || '—']]
-    .map(([k, v]) => `<div class="k">${k}</div><div>${esc(v == null ? '-' : v)}</div>`).join('');
-  const rows = d.txns.length ? d.txns.map(t => `<tr>
-    <td>${ctTxnTag(t)}</td>
-    <td>${esc(t.period_text || '')}</td>
-    <td class="num-cell"><b>${money2(t.amount)}</b></td>
-    <td class="num-cell">${money2(t.invoice_total)}</td>
-    <td>${pct(t.progress)} / ${pct(t.cum_progress)}</td>
-    <td>${t.applied ? '<span class="tag ok">已入账</span>' : '<span class="tag warn">未入账</span>'}</td>
-    <td>${esc((t.created_at || '').slice(0, 10))}${t.source === 'import' ? '<span class="muted">·导入</span>' : ''}</td>
-    <td>
-      <button class="btn-link" data-tact="texts" data-tid="${t.id}">文本</button>
-      <button class="btn-link" data-tact="toggle" data-tid="${t.id}">${t.applied ? '冲销' : '入账'}</button>
-      <button class="btn-link danger" data-tact="tdel" data-tid="${t.id}">删除</button>
-    </td></tr>`).join('') : '<tr><td colspan="8" class="muted">暂无登记记录，点右上「登记核销/付款」新增</td></tr>';
-  const body = `<div class="kv" style="margin-bottom:14px">${kv}</div>
-    <div style="display:flex;align-items:center;justify-content:space-between">
-      <h3 style="margin:6px 0">核销 / 付款登记记录</h3>
-      <button class="btn-primary btn-sm" id="ctdAdd">登记核销/付款</button></div>
-    <div class="table-wrap"><table>
-      <thead><tr><th>类型</th><th>费用期间</th><th>本次金额</th><th>发票合计</th><th>本次/累计进度</th><th>状态</th><th>登记时间</th><th>操作</th></tr></thead>
-      <tbody>${rows}</tbody></table></div>
-    <div class="muted" style="margin-top:10px;font-size:12px">「入账」= 将该批次金额计入合同累计数（核销→已核销；预付→已付款；支付→两者）；「冲销」为反向操作。导入的历史批次默认未入账，累计数以导入时表内数字为准。</div>`;
-  openModal(`合同 ${esc(c.contract_key)} · ${esc((c.project_name || '').slice(0, 26))}`, body, null, true);
-  $('#ctdAdd').addEventListener('click', () => { closeModal(); txnModal(c); });
-  $('#modalBody').querySelectorAll('button[data-tact]').forEach(b => b.addEventListener('click', async () => {
-    const tid = +b.dataset.tid, t = d.txns.find(x => x.id === tid), act = b.dataset.tact;
-    if (act === 'texts') { showTxnTexts(t, c, () => showContractDetail(id)); return; }
-    if (act === 'toggle') {
-      if (!confirm(t.applied ? `确认把该批次 ${money2(t.amount)} 元从合同累计数中冲销？` : `确认把该批次 ${money2(t.amount)} 元计入合同累计数？`)) return;
-      await api(`/contracts/txns/${tid}/toggle-apply`, { method: 'POST' });
-      toast(t.applied ? '已冲销' : '已入账', 'ok'); showContractDetail(id); return;
-    }
-    if (act === 'tdel') {
-      if (!confirm(`确认删除该登记记录（${t.txn_type} ${t.period_text || ''} ${money2(t.amount)} 元）？${t.applied ? '\n该批次已入账，删除会同步从累计数中冲销。' : ''}`)) return;
-      await api('/contracts/txns/' + tid, { method: 'DELETE' });
-      toast('已删除', 'ok'); showContractDetail(id);
-    }
-  }));
-}
-
-/* 登记核销/付款：录入发票 → 自动算合计/进度 → 自动生成OA申请文本 */
-function txnModal(c) {
-  const body = `
-    <div class="muted" style="margin-bottom:10px">合同 <b>${esc(c.contract_key)}</b> · ${esc(c.project_name || '')} · 合同金额 <b>${money2(c.amount)}</b> 元，已付款 ${money2(c.paid_amount)} 元，已核销 ${money2(c.written_off)} 元</div>
-    <div class="form-grid">
-      <div class="fld"><label>业务类型 *</label><select name="txn_type">${CT_TYPES.map(t => `<option>${t}</option>`).join('')}</select></div>
-      <div class="fld"><label>费用期间 *（写入申请文本）</label><input name="period_text" placeholder="如 2026年5月-2026年8月"></div>
-      <div class="fld full"><label>发票金额（每行一张，自动合计；预付可不填）</label><textarea name="__invoices" rows="3" placeholder="51458.92&#10;1640.02"></textarea></div>
-      <div class="fld"><label>本次金额(元)（留空 = 发票合计）</label><input name="amount" placeholder="自动取发票合计"></div>
-      <div class="fld"><label>账单金额(元)（用于金额核对）</label><input name="bill_amount"></div>
-      <div class="fld"><label>发票号</label><input name="invoice_no"></div>
-      <div class="fld"><label>内部备注</label><input name="note" placeholder="如 2025.10-2026.2报销"></div>
-      <div class="fld full"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="__apply" checked style="width:auto">保存后立即计入合同累计数（到账/办结后再入账可去掉勾选）</label></div>
-    </div>
-    <div class="card" style="margin-top:12px;margin-bottom:0"><h3 style="font-size:13px">自动生成预览</h3><div id="ctPreview" class="muted">填写类型、期间和金额后自动生成申请文本。</div></div>`;
-  openModal('登记核销/付款 · ' + (c.contract_key || ''), body, async (form) => {
-    const invoices = (form.__invoices || '').split(/[\n,，、;；]+/).map(s => s.trim()).filter(Boolean).map(Number).filter(x => !isNaN(x) && x !== 0);
-    const payload = {
-      txn_type: form.txn_type, period_text: form.period_text.trim(),
-      amount: form.amount === '' ? null : Number(form.amount),
-      invoices, bill_amount: form.bill_amount === '' ? null : Number(form.bill_amount),
-      invoice_no: form.invoice_no || null, note: form.note || null,
-      apply_now: $('#modalBody [name=__apply]').checked,
-    };
-    if (!payload.period_text) { toast('请填写费用期间', 'err'); return false; }
-    if (!payload.amount && !invoices.length) { toast('请填写本次金额或发票金额', 'err'); return false; }
-    const r = await api(`/contracts/${c.id}/txns`, { method: 'POST', body: JSON.stringify(payload) });
-    toast('登记成功', 'ok');
-    renderContracts();
-    setTimeout(() => showTxnTexts(r.txn, c), 60);
-    return true;
-  });
-  // 实时预览
-  const upd = () => {
-    const f = {}; $('#modalBody').querySelectorAll('input,select,textarea').forEach(el => { if (el.name) f[el.name] = el.value; });
-    const invoices = (f.__invoices || '').split(/[\n,，、;；]+/).map(s => s.trim()).filter(Boolean).map(Number).filter(x => !isNaN(x) && x !== 0);
-    const invTotal = invoices.reduce((a, b) => a + b, 0);
-    const amt = f.amount !== '' ? Number(f.amount) : (invoices.length ? invTotal : null);
-    if (!f.period_text || !amt || isNaN(amt)) { $('#ctPreview').innerHTML = '<span class="muted">填写类型、期间和金额后自动生成申请文本。</span>'; return; }
-    const [v1, v2] = CT_VERBS[f.txn_type] || [f.txn_type, f.txn_type];
-    const p = c.amount ? amt / c.amount : null;
-    const base = (f.txn_type === '预付') ? (c.paid_amount || 0) : (c.written_off || 0);
-    const cum = c.amount ? (base + amt) / c.amount : null;
-    const bill = f.bill_amount !== '' ? Number(f.bill_amount) : null;
-    const check = (invoices.length && bill != null) ? (Math.abs(invTotal - bill) < 0.01
-      ? '<span class="tag ok">发票=账单 ✓</span>'
-      : `<span class="tag danger">差额 ${fmtAmt(invTotal - bill)} 元</span>`) : '';
-    $('#ctPreview').innerHTML = `
-      <div style="margin-bottom:6px">发票 <b>${invoices.length}</b> 张，合计 <b>${money2(invTotal || null) || 0}</b> 元 ${check}
-        · 本次进度 <b>${pct(p)}</b> · 累计进度 <b>${pct(cum)}</b> · 附件数量 <b>${invoices.length ? invoices.length + 3 : '-'}</b></div>
-      <div class="copy-line"><span class="cl-label">付款条件</span><span class="cl-text">现需要按照合同要求${v1}${esc(f.period_text)}费用，费用为${fmtAmt(amt)}元。</span></div>
-      <div class="copy-line"><span class="cl-label">摘要</span><span class="cl-text">${v2}${esc(c.project_name || '')}项目${esc(f.period_text)}费用。</span></div>
-      <div class="copy-line"><span class="cl-label">备注</span><span class="cl-text">${esc(c.contract_name || '')}（${esc(c.project_no || '')}）</span></div>
-      <div class="copy-line"><span class="cl-label">拨款额计算</span><span class="cl-text">${c.amount ? `${fmtAmt(c.amount)}*${(p * 100).toFixed(1)}%` : '-'}</span></div>`;
-  };
-  $('#modalBody').querySelectorAll('input,select,textarea').forEach(el => {
-    el.addEventListener('input', debounce(upd, 200)); el.addEventListener('change', upd);
-  });
-}
-
-/* 批次文本查看 + 一键复制（报OA时直接粘贴） */
-function showTxnTexts(t, c, onClose) {
-  const lines = [['付款条件实际完成情况', t.condition_text], ['摘要', t.summary_text],
-    ['备注', t.remark_text], ['本次拨款额计算', t.calc_text],
-    ['发票号', t.invoice_no], ['附件数量', t.attach_count == null ? null : String(t.attach_count)]];
-  const html = `<div class="muted" style="margin-bottom:8px">
-      ${esc(c.contract_key)} · ${ctTxnTag(t)} ${esc(t.period_text || '')} · 本次 <b>${money2(t.amount)}</b> 元
-      · 本次进度 ${pct(t.progress)} · 累计进度 ${pct(t.cum_progress)} ${t.applied ? '<span class="tag ok">已入账</span>' : '<span class="tag warn">未入账</span>'}</div>` +
-    lines.filter(([, v]) => v).map(([k, v]) => `
-      <div class="copy-line"><span class="cl-label">${k}</span><span class="cl-text">${esc(v)}</span>
-        <button class="btn-link" data-copy="${esc(v)}">复制</button></div>`).join('') +
-    `<div class="copy-line"><span class="cl-label">全部</span><span class="cl-text muted">一次复制以上全部文本</span>
-      <button class="btn-link" id="ctCopyAll">复制全部</button></div>`;
-  openModal('申请文本 · ' + (t.period_text || ''), html, null, true);
-  $('#modalBody').querySelectorAll('button[data-copy]').forEach(b =>
-    b.addEventListener('click', () => copyText(b.dataset.copy)));
-  $('#ctCopyAll').addEventListener('click', () =>
-    copyText(lines.filter(([, v]) => v).map(([k, v]) => `${k}：${v}`).join('\n')));
-  if (onClose) $('#modalClose').addEventListener('click', onClose, { once: true });
-}
-
-/* 导入《付款说明》docx：识别 项目/类型/期间/金额 → 预览确认 → 登记批次并更新合同进度 */
-function importPaymentDocModal() {
-  const body = `
-    <div class="muted" style="margin-bottom:10px">
-      上传报账材料中的《付款说明》Word 文档（.docx），自动识别 <b>项目编号 / 付款类型 / 费用期间 / 付款金额</b>，
-      确认后登记为付款批次并更新合同进度，同时生成「摘要」「付款条件实际完成情况」等财务系统填写文本。
-    </div>
-    <input type="file" id="ctDocFile" accept=".docx">
-    <div id="ctDocPreview" style="margin-top:12px"></div>`;
-  openModal('导入付款说明', body, null, true);
-  const preview = async (contractId) => {
-    const f = $('#ctDocFile').files[0];
-    if (!f) return;
-    $('#ctDocPreview').innerHTML = '<div class="muted">识别中…</div>';
-    try {
-      const d = await uploadPaymentDoc(f, { dry_run: 1, contract_id: contractId || '' });
-      const p = d.parsed;
-      const chosen = d.candidates.find(c => c.id === d.chosen_id);
-      const warn = d.warnings.length
-        ? `<div class="card" style="border-color:var(--warn);margin:8px 0"><b>请注意：</b>${d.warnings.map(esc).join('；')}</div>` : '';
-      const candSel = d.candidates.length > 1 ? `
-        <div class="fld full" style="margin-top:8px"><label>该项目编号对应多个合同，请确认归属</label>
-          <select id="ctDocCand">${d.candidates.map(c =>
-            `<option value="${c.id}" ${c.id === d.chosen_id ? 'selected' : ''}>${esc(c.contract_key)} · ${esc(c.operator || '')} · ${esc((c.project_name || '').slice(0, 20))} · ${money2(c.amount)}元</option>`).join('')}</select></div>` : '';
-      const kv = [['项目编号', p.project_no], ['项目名称（费用列支）', p.project_name],
-        ['付款类型', p.txn_type ? `${p.txn_type}${p.type_word && p.type_word !== p.txn_type ? `（文档措辞：${p.type_word}）` : ''}` : null],
-        ['费用期间', p.period_text], ['付款金额', p.amount != null ? money2(p.amount) + ' 元' : null],
-        ['文档中合同总价', p.contract_total != null ? money2(p.contract_total) + ' 元' : null],
-        ['落款日期', p.doc_date],
-        ['匹配合同', chosen ? `${chosen.contract_key} · ${chosen.operator || ''} · 合同金额 ${money2(chosen.amount)} 元` : null]]
-        .map(([k, v]) => `<div class="k">${k}</div><div>${v == null ? '<span class="muted">未识别</span>' : esc(v)}</div>`).join('');
-      const texts = d.texts ? `
-        <div class="card" style="margin:8px 0 0"><h3 style="font-size:13px">将生成的申请文本（确认后随批次保存）</h3>
-          <div class="copy-line"><span class="cl-label">付款条件</span><span class="cl-text">${esc(d.texts.condition_text)}</span></div>
-          <div class="copy-line"><span class="cl-label">摘要</span><span class="cl-text">${esc(d.texts.summary_text)}</span></div>
-          <div class="copy-line"><span class="cl-label">备注</span><span class="cl-text">${esc(d.texts.remark_text)}</span></div>
-          <div class="copy-line"><span class="cl-label">拨款额计算</span><span class="cl-text">${esc(d.texts.calc_text || '-')} · 本次进度 ${pct(d.texts.progress)} · 累计进度 ${pct(d.texts.cum_progress)}</span></div>
-        </div>` : '';
-      const canCommit = chosen && p.txn_type && p.period_text && p.amount != null;
-      $('#ctDocPreview').innerHTML = `
-        <div class="kv">${kv}</div>${candSel}${warn}${texts}
-        <div class="fld full" style="margin-top:10px"><label style="display:flex;gap:6px;align-items:center">
-          <input type="checkbox" id="ctDocApply" checked style="width:auto">登记后立即计入合同累计数（更新合同进度）</label></div>
-        <button class="btn-primary" id="ctDocConfirm" style="margin-top:8px" ${canCommit ? '' : 'disabled'}>
-          ${canCommit ? `确认登记：${esc(chosen.contract_key)} ${esc(p.txn_type)} ${esc(p.period_text)} ${money2(p.amount)}元` : '识别信息不完整，无法登记'}</button>`;
-      const sel = $('#ctDocCand');
-      if (sel) sel.addEventListener('change', () => preview(+sel.value));
-      if (!canCommit) return;
-      $('#ctDocConfirm').addEventListener('click', async () => {
-        $('#ctDocConfirm').disabled = true; $('#ctDocConfirm').textContent = '登记中…';
-        try {
-          const r = await uploadPaymentDoc(f, {
-            dry_run: 0, contract_id: chosen.id,
-            apply_now: $('#ctDocApply').checked ? 1 : 0,
-          });
-          toast('已登记' + ($('#ctDocApply').checked ? '并更新合同进度' : '（未入账）'), 'ok');
-          closeModal(); renderContracts();
-          setTimeout(() => showTxnTexts(r.txn, r.contract), 60);
-        } catch (e) {
-          toast(e.message, 'err');
-          $('#ctDocConfirm').disabled = false; $('#ctDocConfirm').textContent = '重试登记';
-        }
-      });
-    } catch (e) {
-      $('#ctDocPreview').innerHTML = `<div class="card" style="border-color:var(--danger)"><b style="color:var(--danger)">识别失败：</b>${esc(e.message)}</div>`;
-    }
-  };
-  $('#ctDocFile').addEventListener('change', () => preview());
-}
-
-async function uploadPaymentDoc(file, params) {
-  const fd = new FormData();
-  fd.append('file', file);
-  const qs = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
-  const res = await fetch('/api/contracts/import-payment-doc?' + qs,
-    { method: 'POST', headers: { 'X-Token': State.token }, body: fd });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const d = data.detail;
-    const msg = typeof d === 'string' ? d
-      : Array.isArray(d) ? d.map(x => x.msg || JSON.stringify(x)).join('；')
-        : '识别失败 ' + res.status;
-    throw new Error(msg);
+function renderPermissions() {
+  if (!hasPerm('permissions.manage')) {
+    $('#view').innerHTML = '<div class="empty">当前账号没有管理用户权限的权限</div>';
+    return;
   }
-  return data;
-}
-
-/* 导入《合同明细》sheet（两步：预览 → 确认） */
-function importContractsModal() {
-  const body = `
-    <div class="muted" style="margin-bottom:10px">
-      上传《集团专线&通讯卡台账汇总》xlsx（自动读取其中的 <b>合同明细</b> 页）。<br>
-      合同按「所属合同 + 合同编号」更新或新建；每行携带的当前付款批次会存为登记记录（默认<b>未入账</b>，累计数直接采用表内「已付款/已核销」，「已付款-未核销」按两者之差自动计算）。重复导入同一批次会覆盖，该合同下此前已入账的批次会重置为未入账（累计数以表内为准）。
+  State.permissions.selected = new Set();
+  $('#view').innerHTML = `
+    <div class="page-head">
+      <div><h1>用户权限管理</h1><p>角色决定数据范围；功能权限可逐项自由组合，并对选中用户统一应用。</p></div>
     </div>
-    <input type="file" id="ctFile" accept=".xlsx">
-    <div id="ctImpPreview" style="margin-top:12px"></div>`;
-  openModal('导入合同明细', body, null, true);
-  $('#ctFile').addEventListener('change', async () => {
-    const f = $('#ctFile').files[0];
-    if (!f) return;
-    $('#ctImpPreview').innerHTML = '<div class="muted">解析中…</div>';
-    try {
-      const d = await uploadContracts(f, 1);
-      const rows = d.items.map(i => `<tr><td><b>${esc(i.contract_key)}</b></td><td>${esc(i.operator || '')}</td>
-        <td title="${esc(i.project_name)}">${esc((i.project_name || '').slice(0, 22))}</td>
-        <td class="num-cell">${money2(i.amount)}</td><td>${esc(i.txn || '—')}</td></tr>`).join('');
-      $('#ctImpPreview').innerHTML = `
-        <div class="muted" style="margin-bottom:8px">解析到 <b>${d.count}</b> 个合同行（跳过 ${d.skipped} 行）：</div>
-        <div class="table-wrap" style="max-height:300px"><table>
-          <thead><tr><th>所属合同</th><th>运营商</th><th>项目名称</th><th>合同金额</th><th>当前批次</th></tr></thead>
-          <tbody>${rows}</tbody></table></div>
-        <button class="btn-primary" id="ctImpConfirm" style="margin-top:10px">确认导入 ${d.count} 个合同</button>`;
-      $('#ctImpConfirm').addEventListener('click', async () => {
-        $('#ctImpConfirm').disabled = true; $('#ctImpConfirm').textContent = '导入中…';
-        try {
-          const r = await uploadContracts(f, 0);
-          toast(`导入完成：新增 ${r.inserted}、更新 ${r.updated}、批次 ${r.txns}`, 'ok');
-          closeModal(); renderContracts();
-        } catch (e) { toast(e.message, 'err'); $('#ctImpConfirm').disabled = false; $('#ctImpConfirm').textContent = '重试导入'; }
-      });
-    } catch (e) {
-      $('#ctImpPreview').innerHTML = `<div class="card" style="border-color:var(--danger)"><b style="color:var(--danger)">解析失败：</b>${esc(e.message)}</div>`;
-    }
-  });
+    <div class="kpi-row permission-kpis" id="pmSummary"></div>
+    <div class="card permission-action-card">
+      <div class="toolbar permission-toolbar">
+        <input class="search" id="pmQ" placeholder="搜索 用户名/姓名/单位">
+        <div class="spacer"></div>
+        <span class="muted" id="pmSelected">已选择 0 人</span>
+        <select id="pmRole"><option value="">不修改数据范围</option><option value="branch">本单位数据</option><option value="group">全部单位数据</option></select>
+        <select id="pmUnit"><option value="">请选择所属单位</option></select>
+        <button class="btn-primary" id="pmApply" disabled>应用权限</button>
+      </div>
+      <div class="permission-editor" id="pmPermissionEditor"><span class="muted">请先选择用户，再勾选要授予的功能权限。</span></div>
+      <div class="permission-note">“全部单位/本单位”只决定数据范围；下方功能权限决定能看什么、能操作什么。批量应用会把选中用户统一设置为当前勾选组合。系统始终保留至少一个“管理用户权限”的账号。</div>
+    </div>
+    <div class="table-wrap ledger-table-wrap" id="pmTable"><div class="empty">加载中…</div></div>`;
+  $('#pmQ').addEventListener('input', debounce(e => {
+    State.permissions.q = e.target.value.trim(); renderPermissionRows();
+  }, 200));
+  $('#pmRole').addEventListener('change', togglePermissionUnit);
+  $('#pmApply').addEventListener('click', applySelectedPermissions);
+  loadPermissions();
 }
 
-async function uploadContracts(file, dryRun) {
-  const fd = new FormData();
-  fd.append('file', file);
-  const res = await fetch(`/api/contracts/import?dry_run=${dryRun}`,
-    { method: 'POST', headers: { 'X-Token': State.token }, body: fd });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || '导入失败 ' + res.status);
-  return data;
+async function loadPermissions() {
+  try {
+    const d = await api('/users');
+    State.permissions.data = d;
+    $('#pmSummary').innerHTML = `
+      <div class="kpi accent"><div class="k-label">用户总数</div><div class="k-val">${num(d.summary.total)}</div><div class="k-sub">当前系统账号</div></div>
+      <div class="kpi"><div class="k-label">全部单位数据</div><div class="k-val">${num(d.summary.groups)}</div><div class="k-sub">角色数据范围</div></div>
+      <div class="kpi"><div class="k-label">权限管理员</div><div class="k-val">${num(d.summary.permission_admins)}</div><div class="k-sub">可配置用户权限</div></div>`;
+    $('#pmUnit').innerHTML = '<option value="">请选择所属单位</option>' +
+      d.units.map(unit => `<option value="${esc(unit)}">${esc(unit)}</option>`).join('');
+    togglePermissionUnit();
+    renderPermissionEditor();
+    renderPermissionRows();
+  } catch (e) {
+    $('#pmTable').innerHTML = loadErr(e);
+  }
+}
+
+function permissionFilteredItems() {
+  const d = State.permissions.data;
+  if (!d) return [];
+  const q = State.permissions.q.toLowerCase();
+  if (!q) return d.items;
+  return d.items.filter(item =>
+    [item.username, item.display, item.unit, USER_ROLE[item.role]]
+      .some(value => String(value || '').toLowerCase().includes(q)));
+}
+
+function renderPermissionRows() {
+  const box = $('#pmTable');
+  if (!box || !State.permissions.data) return;
+  const items = permissionFilteredItems();
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">没有符合条件的用户</div>';
+    syncPermissionSelection(); return;
+  }
+  const rows = items.map(item => `<tr>
+    <td><input type="checkbox" class="pm-ck" data-user="${esc(item.username)}"
+      ${State.permissions.selected.has(item.username) ? 'checked' : ''}></td>
+    <td><b>${esc(item.username)}</b>${item.is_current ? ' <span class="tag blue">当前账号</span>' : ''}</td>
+    <td>${esc(item.display || '—')}</td>
+    <td>${item.role === 'group' ? '<span class="tag blue">全部单位</span>' : '<span class="tag ok">本单位</span>'}</td>
+    <td>${esc(item.unit || '—')}</td>
+    <td class="permission-tags">${item.permission_labels.slice(0, 5).map(label => `<span class="tag gray">${esc(label)}</span>`).join('')}
+      ${item.permission_labels.length > 5 ? `<span class="muted">等 ${item.permission_labels.length} 项</span>` : ''}
+      ${item.permission_labels.length ? '' : '<span class="tag danger">未授权</span>'}</td>
+  </tr>`).join('');
+  box.innerHTML = `<table>
+    <thead><tr><th><input type="checkbox" id="pmCkAll" title="全选当前结果"></th>
+      <th>用户名</th><th>显示名称</th><th>数据范围</th><th>所属单位</th><th>功能权限</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+  const all = $('#pmCkAll');
+  const checks = [...box.querySelectorAll('.pm-ck')];
+  all.checked = checks.length > 0 && checks.every(c => State.permissions.selected.has(c.dataset.user));
+  all.addEventListener('change', () => {
+    checks.forEach(c => {
+      c.checked = all.checked;
+      if (all.checked) State.permissions.selected.add(c.dataset.user);
+      else State.permissions.selected.delete(c.dataset.user);
+    });
+    syncPermissionSelection();
+  });
+  checks.forEach(c => c.addEventListener('change', () => {
+    if (c.checked) State.permissions.selected.add(c.dataset.user);
+    else State.permissions.selected.delete(c.dataset.user);
+    all.checked = checks.every(x => x.checked);
+    syncPermissionSelection();
+  }));
+  syncPermissionSelection();
+}
+
+function syncPermissionSelection() {
+  const count = State.permissions.selected.size;
+  const text = $('#pmSelected');
+  const button = $('#pmApply');
+  if (text) text.textContent = `已选择 ${count} 人`;
+  if (button) button.disabled = count === 0;
+  renderPermissionEditor();
+}
+
+function renderPermissionEditor() {
+  const box = $('#pmPermissionEditor');
+  const d = State.permissions.data;
+  if (!box || !d) return;
+  const selectedItems = d.items.filter(item => State.permissions.selected.has(item.username));
+  const single = selectedItems.length === 1 ? selectedItems[0] : null;
+  const selectedPermissions = new Set(single ? single.permissions : []);
+  const groups = [];
+  d.permission_defs.forEach(def => {
+    let group = groups.find(item => item.name === def.group);
+    if (!group) { group = { name: def.group, items: [] }; groups.push(group); }
+    group.items.push(def);
+  });
+  box.innerHTML = groups.map(group => `<div class="permission-group">
+    <b>${esc(group.name)}</b><div>${group.items.map(def => `<label>
+      <input type="checkbox" class="pm-perm" value="${esc(def.key)}"
+        ${selectedPermissions.has(def.key) ? 'checked' : ''}>${esc(def.label)}</label>`).join('')}</div>
+  </div>`).join('');
+  const role = $('#pmRole'), unit = $('#pmUnit');
+  if (role) role.value = single ? single.role : '';
+  if (unit) unit.value = single && single.role === 'branch' ? (single.unit || '') : '';
+  togglePermissionUnit();
+}
+
+function togglePermissionUnit() {
+  const role = $('#pmRole');
+  const unit = $('#pmUnit');
+  if (!role || !unit) return;
+  const branch = role.value === 'branch';
+  unit.classList.toggle('hidden', !branch);
+  unit.disabled = !branch;
+}
+
+async function applySelectedPermissions() {
+  const usernames = [...State.permissions.selected];
+  if (!usernames.length) return;
+  const role = $('#pmRole').value;
+  const unit = role === 'branch' ? $('#pmUnit').value : null;
+  if (role === 'branch' && !unit) { toast('请选择所属单位', 'err'); return; }
+  const permissions = [...document.querySelectorAll('.pm-perm:checked')].map(input => input.value);
+  const target = role === 'group' ? '全部单位数据' :
+    (role === 'branch' ? `本单位数据（${unit}）` : '保持现有数据范围');
+  if (!confirm(`确认将选中的 ${usernames.length} 个用户统一设置为 ${permissions.length} 项功能权限，并将数据范围设为“${target}”？`)) return;
+  try {
+    const oldUser = JSON.stringify(State.user);
+    const r = await api('/users/batch-permissions', { method: 'POST', body: JSON.stringify(
+      { usernames, permissions, role: role || null, unit }) });
+    State.user = Object.assign({}, State.user, r.me);
+    localStorage.setItem('user', JSON.stringify(State.user));
+    toast(`已更新 ${r.changed} 个用户权限`, 'ok');
+    if (JSON.stringify(State.user) !== oldUser) {
+      await boot();
+      return;
+    }
+    State.permissions.selected = new Set();
+    await loadPermissions();
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 /* ================= 操作日志 视图 ================= */
-const LOG_MODULE = { realname: '实名制卡', iot: '物联网卡', application: '申请单', import: '导入', bills: '账单', contract: '合同费用' };
+const LOG_MODULE = { realname: '实名制卡', iot: '物联网卡', application: '申请单', import: '导入',
+  bills: '账单', user_permission: '用户权限' };
 const LOG_ACTION = { create: '新增', update: '编辑', delete: '删除', submit: '提交',
-  approve: '审批通过', reject: '审批拒绝', revoke: '撤销', import: '导入', txn: '付款登记' };
+  approve: '审批通过', reject: '审批拒绝', revoke: '撤销', import: '导入',
+  permission: '权限修改' };
 function renderLogs() {
   const st = State.log;
   $('#view').innerHTML = `
@@ -1769,291 +2110,14 @@ function showLogDetail(l) {
   openModal('操作详情', body, null, true);
 }
 
-/* ---------------- 续建项目预算台账 ---------------- */
-function loadErr(e) {
-  const msg = esc(e && e.message || '未知错误');
-  const hint = /404|未找到|not found/i.test(msg)
-    ? '接口不存在，通常是<b>后端服务还是旧版本</b>——请关闭启动窗口后重新双击「启动系统」，让新功能与数据表生效。'
-    : '请重试；若持续失败，检查后端启动窗口的报错信息。';
-  return `<div class="card" style="border-color:var(--danger)">
-    <b style="color:var(--danger)">加载失败：</b>${msg}
-    <div class="muted" style="margin-top:6px;font-size:12px">${hint}</div>
-    <button class="btn-ghost btn-sm" style="margin-top:10px" onclick="switchView(State.view)">重试</button></div>`;
-}
-const wan = v => v == null ? '-' : (Number(v) / 10000).toLocaleString('zh-CN',
-  { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const mLabel = p => { const s = String(p == null ? '' : p).replace(/\D/g, ''); return s.length >= 6 ? `${+s.slice(4, 6)}月` : (p || '-'); };
-
-async function renderProjects() {
-  const st = State.project;
-  $('#view').innerHTML = '<div class="empty">加载中…</div>';
-  let d;
-  try { d = await api('/projects/overview'); }
-  catch (e) { $('#view').innerHTML = loadErr(e); return; }
-  State.project._d = d;
-  const sumZ = d.projects.reduce((a, p) => a + (p.payable || 0), 0);
-  const sumW = d.projects.reduce((a, p) => a + (p.W || 0), 0);
-  const rowHtml = p => {
-    const exp = st.expanded[p.project_no];
-    const warnBudget = p.AE != null && p.AE < 0;
-    const miss = p.missing_period;
-    const detail = exp ? `<tr class="sub-row"><td colspan="9"><div class="table-wrap">
-      <table class="sub"><thead><tr><th>所属合同</th><th>运营商</th><th>截止</th><th>预付账期</th><th>报销账期</th>
-      <th>月费用O</th><th>剩余月份G</th><th>修正P</th><th>剩余应付</th><th>操作</th></tr></thead>
-      <tbody>${p.contracts.map(c => `<tr class="${c.expired ? 'muted' : ''}">
-        <td>${esc(c.contract_key)}${c.expired ? ' <span class="tag gray">已到期</span>' : ''}${c.missing_period && !c.expired ? ' <span class="tag warn">缺账期</span>' : ''}</td>
-        <td>${esc(c.operator || '')}</td><td>${esc(c.end_period || '-')}</td>
-        <td>${esc(c.prepay_period || '-')}</td><td>${esc(c.reimburse_period || '-')}</td>
-        <td class="num-cell">${money2(c.O)}</td><td class="num-cell">${c.G == null ? '-' : c.G}</td>
-        <td class="num-cell">${money2(c.P)}</td>
-        <td class="num-cell"><b>${money2(c.payable)}</b></td>
-        <td><button class="btn-link" data-adj="${c.contract_id}" data-p="${c.payment_adjust || 0}">修正</button></td>
-      </tr>`).join('')}</tbody></table></div></td></tr>` : '';
-    return `<tr>
-      <td><button class="btn-link" data-exp="${p.project_no}">${exp ? '▾' : '▸'}</button> ${esc(p.project_no)}</td>
-      <td title="${esc(p.project_name)}">${esc((p.project_name || '').slice(0, 26))}${miss ? ' <span class="tag warn" title="有合同缺账期">!</span>' : ''}</td>
-      <td class="num-cell">${money2(p.W)}</td>
-      <td class="num-cell"><b>${money2(p.payable)}</b>${p.fully_paid ? ' <span class="tag ok">已付清</span>' : ''}</td>
-      <td class="num-cell">${p.annual_budget == null ? '<span class="muted">未填</span>' : money2(p.annual_budget)}</td>
-      <td class="num-cell">${money2(p.year_paid)}</td>
-      <td class="num-cell">${p.AD == null ? '-' : money2(p.AD)}</td>
-      <td class="num-cell" style="color:${warnBudget ? 'var(--danger)' : 'inherit'}">${p.AE == null ? '-' : money2(p.AE)}</td>
-      <td><button class="btn-link" data-budget="${p.project_no}">编辑预算</button></td>
-    </tr>${detail}`;
-  };
-  $('#view').innerHTML = `
-    <div class="kpi-row">
-      <div class="kpi accent"><div class="k-label">续建项目数</div><div class="k-val">${num(d.projects.length)}</div></div>
-      <div class="kpi"><div class="k-label">月费用合计</div><div class="k-val">${num(Math.round(sumW))}</div><div class="k-sub">元/月</div></div>
-      <div class="kpi warn"><div class="k-label">预计剩余付款总额</div><div class="k-val">${num(Math.round(sumZ))}</div><div class="k-sub">元 · 到合同截止</div></div>
-    </div>
-    <div class="muted" style="margin:2px 0 10px;font-size:12px">
-      预计剩余付款总额 = Σ(剩余付款月份 × 月费用 + 修正)，其中<b>剩余付款月份 = 合同截止 − 预付账期</b>；预付账期到达合同截止即为 0（已付清）。月费用来自资产统计；在「合同费用」登记预付/核销后，预付账期自动前移、此处实时重算。金额单位：元。</div>
-    <div class="toolbar">
-      <div class="spacer"></div>
-      <button class="btn-ghost btn-sm" id="pjAssets">导入资产统计</button>
-      <button class="btn-ghost btn-sm" id="pjToApply">去月度申报 →</button>
-    </div>
-    <div class="table-wrap">${d.projects.length ? `<table>
-      <thead><tr><th>项目编号</th><th>项目名称</th><th>月费用</th><th>预计剩余付款总额</th>
-      <th>年度预算</th><th>年度已付款</th><th>年度预算剩余</th><th>预算差额</th><th>操作</th></tr></thead>
-      <tbody>${d.projects.map(rowHtml).join('')}</tbody></table>`
-      : '<div class="empty">暂无数据，请先在「合同费用」导入合同明细，并在此「导入资产统计」</div>'}</div>`;
-  $('#pjAssets').addEventListener('click', importAssetsModal);
-  $('#pjToApply').addEventListener('click', () => switchView('apply'));
-  $('#view').querySelectorAll('button[data-exp]').forEach(b => b.addEventListener('click', () => {
-    const k = b.dataset.exp; st.expanded[k] = !st.expanded[k]; renderProjects();
-  }));
-  $('#view').querySelectorAll('button[data-budget]').forEach(b => b.addEventListener('click', () => {
-    editProjectBudget(d.projects.find(p => p.project_no === b.dataset.budget));
-  }));
-  $('#view').querySelectorAll('button[data-adj]').forEach(b => b.addEventListener('click', () => {
-    editAdjust(+b.dataset.adj, +b.dataset.p);
-  }));
-}
-
-function editProjectBudget(p) {
-  const body = `<div class="form-grid">
-    <div class="fld full"><label>项目名称</label><input name="project_name" value="${esc(p.project_name || '')}"></div>
-    <div class="fld"><label>2026申报年度预算(元)</label><input name="annual_budget" value="${p.annual_budget == null ? '' : p.annual_budget}"></div>
-    <div class="fld"><label>2026年度已付款(元)</label><input name="year_paid" value="${p.year_paid || 0}"></div>
-    <div class="fld full"><label>备注</label><input name="remark" value="${esc(p.remark || '')}"></div>
-  </div><div class="muted" style="margin-top:8px;font-size:12px">年度预算、已付款为人工申报值；年度预算剩余 = 年度预算 − 已付款，预算差额 = 年度预算剩余 − 预计剩余付款总额。</div>`;
-  openModal('编辑年度预算 · ' + p.project_no, body, async (form) => {
-    ['annual_budget', 'year_paid'].forEach(f => { form[f] = form[f] === '' ? null : Number(form[f]); });
-    await api('/projects/' + encodeURIComponent(p.project_no), { method: 'PUT', body: JSON.stringify(form) });
-    toast('已保存', 'ok'); renderProjects(); return true;
-  });
-}
-
-function editAdjust(cid, cur) {
-  const body = `<div class="fld"><label>付款总额修正 P（元，可为负）</label><input name="payment_adjust" value="${cur || 0}"></div>
-    <div class="muted" style="margin-top:8px;font-size:12px">对应 Excel 续建项目 P 列，手工调整。预计剩余付款总额 R = 剩余月份×月费用 + P − 剩余待核销。</div>`;
-  openModal('付款总额修正', body, async (form) => {
-    await api('/contracts/' + cid + '/adjust', { method: 'PUT', body: JSON.stringify({ payment_adjust: Number(form.payment_adjust || 0) }) });
-    toast('已保存', 'ok'); renderProjects(); return true;
-  });
-}
-
-function importAssetsModal() {
-  const body = `<div class="muted" style="margin-bottom:10px">
-    上传《集团专线&通讯卡台账汇总》xlsx（自动读取 <b>资产统计</b> 页）。<br>
-    月费用 = Σ 数量 ×(实际单价，缺失则基础单价)，按「所属合同 + 类别」汇总。<br>
-    <b>整表替换</b>：文件中出现的合同，其旧资产明细会先删除再导入（重复导入不翻倍）。</div>
-    <input type="file" id="asFile" accept=".xlsx">
-    <div id="asPreview" style="margin-top:12px"></div>`;
-  openModal('导入资产统计', body, null, true);
-  $('#asFile').addEventListener('change', async () => {
-    const f = $('#asFile').files[0]; if (!f) return;
-    $('#asPreview').innerHTML = '<div class="muted">解析中…</div>';
-    try {
-      const d = await uploadAssets(f, 1);
-      const rows = d.lines.map(i => `<tr><td>${esc(i.contract_key)}</td><td>${esc(i.category)}</td><td class="num-cell">${money2(i.monthly_fee)}</td></tr>`).join('');
-      $('#asPreview').innerHTML = `<div class="muted" style="margin-bottom:8px">解析到 <b>${d.count}</b> 行资产，按合同+类别汇总的月费用：</div>
-        <div class="table-wrap" style="max-height:300px"><table><thead><tr><th>所属合同</th><th>类别</th><th>月费用(元)</th></tr></thead><tbody>${rows}</tbody></table></div>
-        <button class="btn-primary" id="asConfirm" style="margin-top:10px">确认导入</button>`;
-      $('#asConfirm').addEventListener('click', async () => {
-        $('#asConfirm').disabled = true; $('#asConfirm').textContent = '导入中…';
-        try {
-          const r = await uploadAssets(f, 0);
-          toast(`导入完成：${r.inserted} 行，覆盖合同 ${r.contracts} 个，新建项目 ${r.new_projects} 个`, 'ok');
-          closeModal(); renderProjects();
-        } catch (e) { toast(e.message, 'err'); $('#asConfirm').disabled = false; $('#asConfirm').textContent = '重试导入'; }
-      });
-    } catch (e) {
-      $('#asPreview').innerHTML = `<div class="card" style="border-color:var(--danger)"><b style="color:var(--danger)">解析失败：</b>${esc(e.message)}</div>`;
-    }
-  });
-}
-
-async function uploadAssets(file, dryRun) {
-  const fd = new FormData(); fd.append('file', file);
-  const res = await fetch(`/api/assets/import?dry_run=${dryRun}`, { method: 'POST', headers: { 'X-Token': State.token }, body: fd });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || '导入失败 ' + res.status);
-  return data;
-}
-
-/* ---------------- 月度申报 ---------------- */
-function nextMonthYYYYMM() {
-  const n = new Date();
-  let y = n.getFullYear(), m = n.getMonth() + 2;   // getMonth 0起：+2=下个月
-  if (m > 12) { m -= 12; y++; }
-  return `${y}${String(m).padStart(2, '0')}`;
-}
-const ymText = p => { const s = String(p || '').replace(/\D/g, ''); return s.length >= 6 ? `${+s.slice(0, 4)}年${+s.slice(4, 6)}月` : ''; };
-const ymAddMonth = p => { const s = String(p || '').replace(/\D/g, ''); if (s.length < 6) return ''; let y = +s.slice(0, 4), m = +s.slice(4, 6) + 1; if (m > 12) { m = 1; y++; } return `${y}${String(m).padStart(2, '0')}`; };
-const ymDiff = (a, b) => { const sa = String(a || '').replace(/\D/g, ''), sb = String(b || '').replace(/\D/g, ''); if (sa.length < 6 || sb.length < 6) return null; return (+sa.slice(0, 4) - +sb.slice(0, 4)) * 12 + (+sa.slice(4, 6) - +sb.slice(4, 6)); };
-
-/* 月度申报页内快捷登记预付/核销：直接对该项目的合同下批次，自动前移账期 */
-function applyTxnModal(item) {
-  const cs = item.contracts || [];
-  if (!cs.length) { toast('该项目没有可登记的合同', 'err'); return; }
-  const defFor = c => {
-    const from = ymAddMonth(c.prepay_period), to = c.end_period;
-    const months = ymDiff(to, c.prepay_period);
-    return {
-      period: (from && to) ? `${ymText(from)}-${ymText(to)}` : '',
-      amount: (months && months > 0) ? Math.round((c.O || 0) * months * 100) / 100 : (c.payable || 0),
-    };
-  };
-  const d0 = defFor(cs[0]);
-  const body = `<div class="form-grid">
-    ${cs.length > 1
-      ? `<div class="fld full"><label>合同</label><select name="cid" id="atCid">${cs.map((c, i) =>
-          `<option value="${i}">${esc(c.contract_key)}（${esc(c.operator || '')}，预付至${esc(c.prepay_period || '-')}，截止${esc(c.end_period || '-')}）</option>`).join('')}</select></div>`
-      : `<input type="hidden" name="cid" value="0"><div class="fld full"><label>合同</label><div class="muted">${esc(cs[0].contract_key)}（预付至 ${esc(cs[0].prepay_period || '-')}，截止 ${esc(cs[0].end_period || '-')}）</div></div>`}
-    <div class="fld"><label>类型</label><select name="txn_type"><option value="预付">预付</option><option value="核销">核销</option><option value="支付">支付</option></select></div>
-    <div class="fld"><label>金额(元)</label><input name="amount" id="atAmt" value="${d0.amount}"></div>
-    <div class="fld full"><label>费用期间</label><input name="period_text" id="atPeriod" value="${esc(d0.period)}" placeholder="如 2026年6月-2026年8月"></div>
-  </div>
-  <div class="muted" style="margin-top:8px;font-size:12px">登记后：预付→预付账期前移、核销→报销账期前移（取费用期间末月）。付清后本项目会自动移出月度申报。金额可大于实付。</div>`;
-  openModal('登记预付/核销 · ' + item.project_no, body, async (form) => {
-    const c = cs[+(form.cid || 0)];
-    if (!form.period_text) { toast('请填费用期间', 'err'); return false; }
-    if (!form.amount) { toast('请填金额', 'err'); return false; }
-    await api('/contracts/' + c.contract_id + '/txns', {
-      method: 'POST', body: JSON.stringify({
-        txn_type: form.txn_type, period_text: form.period_text,
-        amount: Number(form.amount), apply_now: true })
-    });
-    toast('已登记，账期已更新', 'ok');
-    renderApply();
-    return true;
-  });
-  const sel = document.getElementById('atCid');
-  if (sel) sel.addEventListener('change', () => {
-    const dd = defFor(cs[+sel.value]);
-    document.getElementById('atPeriod').value = dd.period;
-    document.getElementById('atAmt').value = dd.amount;
-  });
-}
-
-async function renderApply() {
-  const st = State.applyM;
-  if (!st.period) st.period = nextMonthYYYYMM();     // 默认预填下个月
-  $('#view').innerHTML = '<div class="empty">加载中…</div>';
-  let d;
-  try { d = await api('/apply/' + st.period); }
-  catch (e) { $('#view').innerHTML = loadErr(e); return; }
-  // 预付账期已到合同截止 → 剩余应付=0 → 已付清，自动移出本期申报（缺账期的仍保留待处理）
-  st._items = d.items.map(x => {
-    const active = !!x.saved || !x.fully_paid;
-    return { ...x, active,
-      amount_wan: active ? (x.amount == null ? '' : +(x.amount / 10000).toFixed(2)) : '' };
-  });
-  paintApply();
-}
-
-/* 从内存中的 st._items 渲染（不请求后端），供「加入」等本地改动后重绘 */
-function paintApply() {
-  const st = State.applyM;
-  const activeIdx = st._items.map((it, i) => i).filter(i => st._items[i].active);
-  const paidIdx = st._items.map((it, i) => i).filter(i => !st._items[i].active);
-  const rowHtml = i => { const it = st._items[i]; return `<tr>
-    <td>${esc(it.project_no)}${it.missing_period ? ' <span class="tag warn" title="有合同缺账期，账期补齐后金额才准">缺账期</span>' : ''}</td>
-    <td title="${esc(it.project_name)}">${esc((it.project_name || '').slice(0, 26))}</td>
-    <td class="num-cell muted">${wan(it.default_amount)}</td>
-    <td><input class="cell-input" style="width:90px;text-align:right" data-amt="${i}" value="${it.amount_wan}"></td>
-    <td><input class="cell-input" style="width:80px" data-mon="${i}" value="${esc(it.apply_month || st.period)}"></td>
-    <td><input class="cell-input" style="width:100%" data-note="${i}" value="${esc(it.note || '')}" placeholder="备注"></td>
-    <td><button class="btn-link" data-txn="${i}">登记预付/核销</button></td>
-  </tr>`; };
-  const rows = activeIdx.map(rowHtml).join('');
-  const paidHtml = paidIdx.length ? `
-    <details style="margin-top:14px"><summary class="muted" style="cursor:pointer;font-size:13px">
-      已付清 · 本期无需申报（${paidIdx.length}）—— 预付账期已到合同截止；如需仍纳入，点「加入」</summary>
-      <div class="table-wrap" style="margin-top:8px"><table>
-        <thead><tr><th>项目编号</th><th>项目名称</th><th>预计剩余(万)</th><th></th></tr></thead>
-        <tbody>${paidIdx.map(i => { const it = st._items[i]; return `<tr class="muted">
-          <td>${esc(it.project_no)}</td><td>${esc((it.project_name || '').slice(0, 28))}</td>
-          <td class="num-cell">${wan(it.default_amount)}</td>
-          <td><button class="btn-link" data-add="${i}">加入</button></td></tr>`; }).join('')}</tbody></table></div></details>` : '';
-  $('#view').innerHTML = `
-    <div class="toolbar">
-      <label class="muted" style="align-self:center">申报期(YYYYMM)：</label>
-      <input class="search" id="apPeriod" style="max-width:120px" value="${esc(st.period)}">
-      <span class="muted" style="align-self:center;font-size:12px">默认预填下月</span>
-      <div class="spacer"></div>
-      <button class="btn-ghost btn-sm" id="apSave">保存</button>
-      <button class="btn-primary btn-sm" id="apExport">导出 Excel</button>
-    </div>
-    <div class="muted" style="margin:2px 0 10px;font-size:12px">金额单位<b>万元</b>。「默认」为预计剩余付款总额(按合同进度自动算)；<b>预付账期到达合同截止即视为已付清，自动移出本期申报</b>。你在「合同费用」里登记预付/核销后，回本页刷新即自动更新。</div>
-    <div class="table-wrap"><table>
-      <thead><tr><th>项目编号</th><th>项目名称</th><th>默认(万)</th><th>申请金额(万)</th><th>申报月</th><th>备注</th><th>操作</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">本期所有项目均已付清，无需申报</td></tr>'}</tbody></table></div>
-    ${paidHtml}`;
-  $('#apPeriod').addEventListener('change', e => { st.period = e.target.value.replace(/\D/g, '').slice(0, 6); renderApply(); });
-  $('#view').querySelectorAll('input[data-amt]').forEach(inp => inp.addEventListener('input', e => { st._items[+e.target.dataset.amt].amount_wan = e.target.value; }));
-  $('#view').querySelectorAll('input[data-mon]').forEach(inp => inp.addEventListener('input', e => { st._items[+e.target.dataset.mon].apply_month = e.target.value; }));
-  $('#view').querySelectorAll('input[data-note]').forEach(inp => inp.addEventListener('input', e => { st._items[+e.target.dataset.note].note = e.target.value; }));
-  $('#view').querySelectorAll('button[data-add]').forEach(b => b.addEventListener('click', () => {
-    const it = st._items[+b.dataset.add];
-    it.active = true;
-    if (it.amount_wan === '' || it.amount_wan == null) it.amount_wan = +((it.default_amount || 0) / 10000).toFixed(2);
-    paintApply();
-  }));
-  $('#view').querySelectorAll('button[data-txn]').forEach(b => b.addEventListener('click', () => applyTxnModal(st._items[+b.dataset.txn])));
-  $('#apSave').addEventListener('click', saveApply);
-  $('#apExport').addEventListener('click', async () => { await saveApply(true); downloadFile('/apply/' + st.period + '/export'); });
-}
-
-async function saveApply(silent) {
-  const st = State.applyM;
-  const items = st._items.map(it => ({
-    project_no: it.project_no,
-    amount: (it.amount_wan === '' || it.amount_wan == null) ? null : Math.round(Number(it.amount_wan) * 10000 * 100) / 100,
-    apply_month: (String(it.apply_month || st.period).replace(/\D/g, '').slice(0, 6)) || st.period,
-    note: it.note || null,
-  }));
-  await api('/apply/' + st.period, { method: 'PUT', body: JSON.stringify({ items }) });
-  if (!silent) toast('已保存', 'ok');
-}
-
 /* 启动：有 token 直接进入，否则显示登录 */
 (async function init() {
   if (State.token && State.user) {
-    try { await api('/me'); await boot(); }
+    try {
+      State.user = await api('/me');
+      localStorage.setItem('user', JSON.stringify(State.user));
+      await boot();
+    }
     catch { logout(); }
   }
 })();

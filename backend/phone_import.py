@@ -23,6 +23,7 @@ ALIASES = {
 # 号码列候选的表头关键词（用于识别/排序，真正判定还看值是否 11 位手机号）
 PHONE_HEADER = ["手机号", "号码", "新号码", "联通卡号", "移动卡号", "电信卡号", "卡号", "msisdn", "服务号码"]
 MOBILE_RE = re.compile(r"^1[3-9]\d{9}$")
+FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９＋", "0123456789+")
 
 
 def _txt(v):
@@ -38,8 +39,22 @@ def clean_phone(v):
     s = _txt(v)
     if not s:
         return None
-    s = re.sub(r"[\s\-]", "", s)
+    s = s.translate(FULLWIDTH_DIGITS)
+    s = re.sub(r"[\s\-（）()]", "", s)
+    if s.startswith("+86"):
+        s = s[3:]
+    elif s.startswith("0086"):
+        s = s[4:]
+    elif s.startswith("86") and len(s) == 13:
+        s = s[2:]
     return s if MOBILE_RE.match(s) else None
+
+
+def phone_error(v):
+    raw = _txt(v)
+    if not raw:
+        return None
+    return None if clean_phone(raw) else "手机号格式不正确（应为11位且以1开头）"
 
 
 def clean_id(v):
@@ -103,14 +118,20 @@ def parse(content: bytes, phone_col=None) -> dict:
 
     data = grid[hr + 1:]
 
-    # 号码候选列：值大多是 11 位手机号的列
-    phone_cands = []
+    # 号码候选列：优先识别明确的号码表头，同时保留“多数值为手机号”的兼容识别。
+    header_cands = []
+    for ci in range(ncol):
+        h = _norm_header(header[ci])
+        if h and any(_norm_header(key) in h for key in PHONE_HEADER):
+            header_cands.append(ci)
+    phone_cands = list(header_cands)
     for ci in range(ncol):
         vals = [clean_phone(r[ci]) for r in data if ci < len(r)]
         good = [v for v in vals if v]
         nonempty = [r[ci] for r in data if ci < len(r) and r[ci] not in (None, "")]
         if good and len(good) >= max(1, len(nonempty) * 0.5):
-            phone_cands.append(ci)
+            if ci not in phone_cands:
+                phone_cands.append(ci)
     if not phone_cands:
         raise ValueError("未找到任何「手机号/卡号」列（11 位号码）")
     if isinstance(phone_col, int) and 0 <= phone_col < ncol:
@@ -123,16 +144,18 @@ def parse(content: bytes, phone_col=None) -> dict:
         return r[ci] if ci is not None and ci < len(r) else None
 
     rows = []
-    for r in data:
+    for excel_row, r in enumerate(data, hr + 2):
         name = _txt(cell(r, colmap.get("name")))
-        phone = clean_phone(cell(r, phone_col))
+        phone_raw = _txt(cell(r, phone_col))
+        phone = clean_phone(phone_raw)
         idc = clean_id(cell(r, colmap.get("id_card")))
         # 整行皆空跳过
-        if not any([name, phone, idc]):
+        if not any([name, phone_raw, idc]):
             continue
         act = _txt(cell(r, colmap.get("activated")))
         rows.append({
-            "name": name, "phone": phone, "id_card": idc,
+            "row": excel_row, "name": name, "phone": phone, "phone_raw": phone_raw,
+            "phone_error": phone_error(phone_raw), "id_card": idc,
             "unit": _txt(cell(r, colmap.get("unit"))),
             "business_scene": _txt(cell(r, colmap.get("business_scene"))),
             "device_model": _txt(cell(r, colmap.get("device_model"))),

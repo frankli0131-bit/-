@@ -19,3 +19,6 @@ data/
 # Generated exports and temporary Office files
 ~$*
 *.bak
+
+# Claude Code session memory
+.workbuddy/
